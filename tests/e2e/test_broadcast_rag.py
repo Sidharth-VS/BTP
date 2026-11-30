@@ -11,13 +11,23 @@ from typing import Any
 
 import numpy as np
 import pytest
-from flwr.compat.common.typing import (
-    Code,
-    FitIns,
-    FitRes,
-    Parameters,
-    Status,
-)
+
+try:
+    from flwr.compat.common.typing import (
+        Code,
+        FitIns,
+        FitRes,
+        Parameters,
+        Status,
+    )
+except ModuleNotFoundError:
+    from flwr.common.typing import (
+        Code,
+        FitIns,
+        FitRes,
+        Parameters,
+        Status,
+    )
 
 from coordinator.app.flwr_server.strategy import FedRAGStrategy, QueryBroker
 
