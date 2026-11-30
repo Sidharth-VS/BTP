@@ -1,0 +1,54 @@
+# Cross-Encoder Reranker & Cascaded Verifier Configuration
+# Override file path at runtime via env var: JUDGE_CONFIG
+# Ground Rule 2: All new features default to OFF so legacy behavior is unchanged.
+
+rerank:
+  enabled: false
+  model: "cross-encoder/ms-marco-MiniLM-L-6-v2"
+  backend: "sentence_transformers"   # "sentence_transformers" | "onnx"
+  device: "cpu"
+  batch_size: 32
+  max_length: 512
+  max_candidates: 50                 # cap before scoring; keep highest retrieval-score candidates
+  normalization: "sigmoid"           # "sigmoid" | "minmax"
+  timeout_s: 5.0
+  local_files_only: true             # Ground Rule 4: no network calls at request time
+  cache_dir: null                    # optional local HF cache directory
+
+verifier:
+  enabled: false
+  fail_open: true                    # Ground Rule 6: on stage error/timeout, skip & fall back
+  node_stats_path: "workspace/coordinator/verifier_node_stats.json"
+  integrity:
+    enabled: true
+    min_embedding_cosine: 0.90       # returned embedding vs coordinator re-embedding
+    max_chars: 8000
+  outlier:
+    enabled: true
+    z_reject: 4.0
+    z_flag: 2.5
+    min_samples: 30                  # do not reject on outlier until node has this many samples
+  relevance_gate:
+    enabled: true                    # requires rerank.enabled when verifier.enabled is true
+    reject_below: 0.20
+    accept_above: 0.80
+  nli:
+    enabled: false
+    model: "cross-encoder/nli-deberta-v3-base"
+    max_length: 384
+    anchors: 3                       # trusted ACCEPT-ed chunks used as reference
+    max_pairs: 60                    # cap total (anchor, candidate) pairs per query
+    contradiction_reject: 0.80
+    entailment_accept: 0.70
+    timeout_s: 8.0
+    local_files_only: true           # Ground Rule 4: no network calls at request time
+    cache_dir: null
+
+ranking:
+  mode: "legacy"                     # "legacy" | "rerank"
+  # legacy: score * trust
+  # rerank: rerank_score * trust * verifier_confidence
+
+trust:
+  verifier_weight: 0.0               # 0.0 = verifier does not affect TASR trust updates
+  rerank_as_relevance: false         # use rerank_score as TASR relevance signal

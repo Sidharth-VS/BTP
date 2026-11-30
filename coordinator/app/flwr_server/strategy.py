@@ -15,14 +15,24 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 from coordinator.app.flwr_server.admission import NodeAdmissionManager
 
 import numpy as np
-from flwr.compat.common.typing import (
-    EvaluateIns,
-    EvaluateRes,
-    FitIns,
-    FitRes,
-    Parameters,
-    Scalar,
-)
+try:
+    from flwr.compat.common.typing import (
+        EvaluateIns,
+        EvaluateRes,
+        FitIns,
+        FitRes,
+        Parameters,
+        Scalar,
+    )
+except ModuleNotFoundError:
+    from flwr.common.typing import (
+        EvaluateIns,
+        EvaluateRes,
+        FitIns,
+        FitRes,
+        Parameters,
+        Scalar,
+    )
 from flwr.server.client_manager import ClientManager
 from flwr.server.client_proxy import ClientProxy
 from flwr.server.strategy import Strategy
