@@ -33,3 +33,10 @@ pytest-asyncio = "^0.23.0"
 [build-system]
 requires = ["poetry-core"]
 build-backend = "poetry.core.masonry.api"
+
+
+[tool.pytest.ini_options]
+markers = [
+    "slow: tests that load real ML models (run manually with -m slow)",
+    "e2e: end-to-end integration tests",
+]
