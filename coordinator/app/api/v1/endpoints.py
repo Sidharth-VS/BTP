@@ -152,6 +152,7 @@ def _embedding_mismatch(claimed: Any, recomputed: Any) -> Optional[float]:
 
 @router.post("/query", response_model=QueryResponse)
 async def query(req: QueryRequest) -> QueryResponse:
+    global reranker
     flower = get_flower_server()
 
     # 1. Register newly detected nodes into TASR state
@@ -186,12 +187,13 @@ async def query(req: QueryRequest) -> QueryResponse:
             )
 
     # 2. Compute query embedding & obtain primary and feedback node targets
-    q_emb = embedder.embed_query(req.query)
+    q_emb = await asyncio.to_thread(embedder.embed_query, req.query)
     primary_routed, feedback_targets = tasr_router.route_query(q_emb)
 
     # 3. Dispatch to all feedback targets (Primary + Scheduled Exploration)
     try:
-        result = flower.broker.submit_query(
+        result = await asyncio.to_thread(
+            flower.broker.submit_query,
             query=req.query,
             top_k=req.top_k,
             filters=dict(req.filters) if req.filters else {},
@@ -242,9 +244,9 @@ async def query(req: QueryRequest) -> QueryResponse:
     # Optional cross-encoder reranking (never blocks the FastAPI event loop)
     rerank_succeeded = False
     if judge_config.rerank.enabled and candidates:
+        if reranker is None:
+            reranker = build_reranker(judge_config)
         active_reranker = reranker
-        if active_reranker is None:
-            active_reranker = build_reranker(judge_config)
 
         if active_reranker is not None:
             # Cap before scoring: keep highest retrieval-score candidates
@@ -306,17 +308,14 @@ async def query(req: QueryRequest) -> QueryResponse:
     all_sources.sort(key=lambda s: s.rank_score, reverse=True)
 
     if req.use_llm:
-        answer = synthesizer.synthesize(query=req.query, sources=generation_sources)
+        answer = await asyncio.to_thread(
+            synthesizer.synthesize, query=req.query, sources=generation_sources
+        )
     else:
         answer = None
         logger.info("LLM synthesis skipped for query (use_llm=false)")
 
-        
     # 5. Compute TASR feedback signals across all feedback targets.
-    #    The evidence is re-embedded coordinator-side from the returned chunk
-    #    text. A node's submitted `doc_embeddings` and self-reported `score` are
-    #    attacker-controlled, so trusting either lets a node inflate its own
-    #    relevance/consistency and stay at the top of the routing order.
     verified_embeddings: Dict[str, List[List[float]]] = {}
     for nid in feedback_targets:
         results = (node_results.get(nid) or {}).get("results", []) or []
@@ -325,11 +324,11 @@ async def query(req: QueryRequest) -> QueryResponse:
             for chunk in results
             if str(chunk.get("content", "")).strip()
         ]
-        verified_embeddings[nid] = (
-            [list(map(float, vec)) for vec in embedder.embed_documents(contents)]
-            if contents
-            else []
-        )
+        if contents:
+            raw_vecs = await asyncio.to_thread(embedder.embed_documents, contents)
+            verified_embeddings[nid] = [list(map(float, vec)) for vec in raw_vecs]
+        else:
+            verified_embeddings[nid] = []
 
         mismatch = _embedding_mismatch(
             node_doc_embeddings.get(nid, []), verified_embeddings[nid]
@@ -359,9 +358,6 @@ async def query(req: QueryRequest) -> QueryResponse:
     )
 
     # 6. Apply median-thresholded trust updates and persist by hardware fingerprint.
-    #    Clients whose declared domain is far from this query were dispatched only
-    #    to fill k_route slots, so they are excluded from scoring — otherwise they
-    #    are penalised for evidence they could not have had.
     eligible_targets: Optional[set] = None
     if tasr_router.min_query_affinity > 0:
         affinities = tasr_router.query_affinity(q_emb)
@@ -400,7 +396,6 @@ async def query(req: QueryRequest) -> QueryResponse:
         sources=all_sources,
         routing_info=routing_info,
     )
-
 
 @router.post("/nodes/attest", response_model=AttestationResponse)
 def attest_node(req: AttestationRequest) -> AttestationResponse:

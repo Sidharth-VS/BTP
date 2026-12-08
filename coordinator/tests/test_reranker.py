@@ -316,12 +316,47 @@ def test_raising_reranker_with_fail_open_falls_back_to_legacy(
     )
     assert resp.status_code == 200
     sources = resp.json()["sources"]
-    # Legacy ordering preserved on fallback
     assert [s["content"] for s in sources] == [
         "irrelevant high retrieval",
         "relevant lower retrieval",
     ]
     assert sources[0]["rank_score"] == pytest.approx(0.95)
+
+
+def test_lazy_reranker_is_cached_across_requests(
+    query_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build_calls = 0
+    stub = StubCrossEncoderModel(
+        {
+            "irrelevant high retrieval": -1.0,
+            "relevant lower retrieval": 2.0,
+        }
+    )
+
+    def fake_build(cfg: JudgeConfig) -> CrossEncoderReranker:
+        nonlocal build_calls
+        build_calls += 1
+        return CrossEncoderReranker(normalization="sigmoid", _model_instance=stub)
+
+    cfg = JudgeConfig(
+        rerank={"enabled": True},
+        ranking={"mode": "rerank"},
+    )
+    monkeypatch.setattr(endpoints, "judge_config", cfg)
+    monkeypatch.setattr(endpoints, "reranker", None)
+    monkeypatch.setattr(endpoints, "build_reranker", fake_build)
+
+    resp1 = query_client.post(
+        "/api/v1/query", json={"query": "finance question", "use_llm": False}
+    )
+    resp2 = query_client.post(
+        "/api/v1/query", json={"query": "finance question", "use_llm": False}
+    )
+    assert resp1.status_code == 200
+    assert resp2.status_code == 200
+    assert build_calls == 1
+    assert endpoints.reranker is not None
 
 
 def test_timeout_reranker_with_fail_open_falls_back_to_legacy(

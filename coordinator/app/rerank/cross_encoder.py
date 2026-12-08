@@ -181,7 +181,7 @@ class CrossEncoderReranker:
     def score(self, query: str, passages: Sequence[str]) -> list[float]:
         """Score each (query, passage) pair and return values in [0, 1].
 
-        Duplicate passages within a single call are cached by ``hash(text)`` so
+        Duplicate passages within a single call are deduplicated by text so
         they are only evaluated once by the underlying model.
 
         Args:
@@ -209,19 +209,13 @@ class CrossEncoderReranker:
                     f"passages[{idx}] must be str, got {type(passage).__name__}"
                 )
 
-        # Per-call deduplication keyed by hash(text) so duplicate chunks are
-        # scored once without retaining a global cross-query cache.
-        unique_hashes: list[int] = []
+        # Per-call deduplication so duplicate chunks are scored once without
+        # retaining an unbounded global cross-query cache.
         unique_passages: list[str] = []
-        seen: set[int] = set()
-        passage_hashes: list[int] = []
-
+        seen: set[str] = set()
         for text in passage_list:
-            text_hash = hash(text)
-            passage_hashes.append(text_hash)
-            if text_hash not in seen:
-                seen.add(text_hash)
-                unique_hashes.append(text_hash)
+            if text not in seen:
+                seen.add(text)
                 unique_passages.append(text)
 
         model = self._ensure_loaded()
@@ -229,8 +223,7 @@ class CrossEncoderReranker:
         logits = self._predict_logits(model, pairs)
         normalized = self._normalize(logits)
 
-        score_cache: dict[int, float] = {
-            text_hash: float(score)
-            for text_hash, score in zip(unique_hashes, normalized)
+        score_cache: dict[str, float] = {
+            text: float(score) for text, score in zip(unique_passages, normalized)
         }
-        return [score_cache[text_hash] for text_hash in passage_hashes]
+        return [score_cache[text] for text in passage_list]
