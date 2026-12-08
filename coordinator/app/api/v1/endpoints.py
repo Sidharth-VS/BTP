@@ -33,6 +33,12 @@ from shared.schemas.common import (
     RoutingStrategy,
     SourceResult,
 )
+import asyncio
+from coordinator.app.rerank import Reranker, build_reranker
+from coordinator.app.verify.types import Candidate
+from shared.config import JudgeConfig, load_judge_config
+
+
 
 logger = logging.getLogger("coordinator.api")
 router = APIRouter()
@@ -49,7 +55,6 @@ embedder = LocalSentenceTransformerEmbeddings()
 # block in config.yaml (optionally overridden by the K_ROUTE environment
 # variable) via configure_tasr() before the API starts serving.
 tasr_router = TrustAwareRouter()
-
 
 def configure_tasr(tasr_config: Optional[Mapping[str, Any]] = None) -> TrustAwareRouter:
     """Build the TASR router from the coordinator's ``tasr:`` config block.
@@ -105,6 +110,29 @@ def configure_tasr(tasr_config: Optional[Mapping[str, Any]] = None) -> TrustAwar
     )
     return tasr_router
 
+# Default judge configuration (all new features OFF — Ground Rule 2).
+judge_config: JudgeConfig = JudgeConfig()
+reranker: Optional[Reranker] = None
+
+def configure_judge(config: Optional[JudgeConfig] = None) -> JudgeConfig:
+    """Load judge configuration and initialize enabled components.
+
+    When ``config`` is None, loads from ``JUDGE_CONFIG`` / default
+    ``coordinator/judge_config.yaml`` (falling back to all-OFF defaults if
+    the file is absent).
+    """
+    global judge_config, reranker
+
+    judge_config = config if config is not None else load_judge_config()
+    reranker = build_reranker(judge_config)
+    logger.info(
+        "Judge configured (rerank=%s, verifier=%s, ranking=%s)",
+        judge_config.rerank.enabled,
+        judge_config.verifier.enabled,
+        judge_config.ranking.mode,
+    )
+    return judge_config
+
 
 def _embedding_mismatch(claimed: Any, recomputed: Any) -> Optional[float]:
     """Mean cosine between a node's claimed evidence embeddings and the
@@ -123,7 +151,8 @@ def _embedding_mismatch(claimed: Any, recomputed: Any) -> Optional[float]:
 
 
 @router.post("/query", response_model=QueryResponse)
-def query(req: QueryRequest) -> QueryResponse:
+async def query(req: QueryRequest) -> QueryResponse:
+    global reranker
     flower = get_flower_server()
 
     # 1. Register newly detected nodes into TASR state
@@ -136,9 +165,6 @@ def query(req: QueryRequest) -> QueryResponse:
             profile_centroids = info.get("profile_centroids")
             doc_embeddings = info.get("doc_embeddings")
 
-            # A node that never reported a centroid registers at the origin: it then
-            # scores 0 against every query and, if it is ever dispatched, drags the
-            # feedback cohort. Surface it instead of silently routing a zero vector.
             if centroid is None:
                 logger.warning(
                     "Node '%s' registered without a centroid (profile_error=%s) — "
@@ -161,12 +187,13 @@ def query(req: QueryRequest) -> QueryResponse:
             )
 
     # 2. Compute query embedding & obtain primary and feedback node targets
-    q_emb = embedder.embed_query(req.query)
+    q_emb = await asyncio.to_thread(embedder.embed_query, req.query)
     primary_routed, feedback_targets = tasr_router.route_query(q_emb)
 
     # 3. Dispatch to all feedback targets (Primary + Scheduled Exploration)
     try:
-        result = flower.broker.submit_query(
+        result = await asyncio.to_thread(
+            flower.broker.submit_query,
             query=req.query,
             top_k=req.top_k,
             filters=dict(req.filters) if req.filters else {},
@@ -187,52 +214,108 @@ def query(req: QueryRequest) -> QueryResponse:
 
     node_results: Dict[str, Any] = result.get("nodes", {})
 
-    # 4. Extract chunks: separate prompt sources from feedback evidence
-    all_sources: List[SourceResult] = []
-    generation_sources: List[SourceResult] = []
+    # 4. Build merged candidates, optionally rerank, then rank & synthesize
     node_doc_embeddings: Dict[str, List[List[float]]] = {}
+    candidates: List[Candidate] = []
 
     for node_id, node_data in node_results.items():
         doc_embeddings = node_data.get("doc_embeddings", [])
         node_doc_embeddings[node_id] = doc_embeddings
         current_trust = float(tasr_router.compute_trust_weight(node_id))
 
-        for chunk in node_data.get("results", []):
-            similarity = float(chunk.get("score") or 0.0)
-            src = SourceResult(
-                content=str(chunk.get("content", "")),
-                score=similarity,
-                metadata=dict(chunk.get("metadata") or {}),
-                node_id=str(node_id),
-                trust_score=current_trust,
-                # TASR ranking key: an equally similar chunk from a low-trust node
-                # must not outrank one from a trusted node. Clamped at 0 because
-                # `score` is node-reported and a negative value would otherwise fail
-                # response validation.
-                rank_score=max(similarity * current_trust, 0.0),
+        for chunk_idx, chunk in enumerate(node_data.get("results", [])):
+            returned_emb = (
+                doc_embeddings[chunk_idx]
+                if chunk_idx < len(doc_embeddings)
+                else None
             )
-            all_sources.append(src)
-            if node_id in primary_routed:
-                generation_sources.append(src)
+            candidates.append(
+                Candidate(
+                    idx=len(candidates),
+                    text=str(chunk.get("content", "")),
+                    node_id=str(node_id),
+                    node_trust=current_trust,
+                    retrieval_score=float(chunk.get("score") or 0.0),
+                    returned_embedding=returned_emb,
+                    metadata=dict(chunk.get("metadata") or {}),
+                )
+            )
 
-    # Order by similarity × trust (τ_i), not similarity alone. The LLM context is
-    # built from the head of generation_sources, so this is what decides which
-    # chunks the answer is grounded in.
+    # Optional cross-encoder reranking (never blocks the FastAPI event loop)
+    rerank_succeeded = False
+    if judge_config.rerank.enabled and candidates:
+        if reranker is None:
+            reranker = build_reranker(judge_config)
+        active_reranker = reranker
+
+        if active_reranker is not None:
+            # Cap before scoring: keep highest retrieval-score candidates
+            max_cands = judge_config.rerank.max_candidates
+            if len(candidates) > max_cands:
+                candidates.sort(key=lambda c: c.retrieval_score, reverse=True)
+                candidates = candidates[:max_cands]
+
+            passages = [c.text for c in candidates]
+            try:
+                scores = await asyncio.wait_for(
+                    asyncio.to_thread(active_reranker.score, req.query, passages),
+                    timeout=judge_config.rerank.timeout_s,
+                )
+                for cand, rr_score in zip(candidates, scores):
+                    cand.rerank_score = float(rr_score)
+                rerank_succeeded = True
+            except Exception as exc:
+                logger.warning(
+                    "Reranker failed or timed out (fail_open=%s): %s",
+                    judge_config.verifier.fail_open,
+                    exc,
+                )
+                for cand in candidates:
+                    cand.rerank_score = None
+                if not judge_config.verifier.fail_open:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=f"Reranker failed: {exc}",
+                    ) from exc
+
+    use_rerank_ranking = (
+        judge_config.ranking.mode == "rerank"
+        and rerank_succeeded
+        and all(c.rerank_score is not None for c in candidates)
+    )
+
+    all_sources: List[SourceResult] = []
+    generation_sources: List[SourceResult] = []
+    for cand in candidates:
+        if use_rerank_ranking and cand.rerank_score is not None:
+            rank_score = max(cand.rerank_score * cand.node_trust, 0.0)
+        else:
+            rank_score = max(cand.retrieval_score * cand.node_trust, 0.0)
+
+        src = SourceResult(
+            content=cand.text,
+            score=cand.retrieval_score,
+            metadata=cand.metadata,
+            node_id=cand.node_id,
+            trust_score=cand.node_trust,
+            rank_score=rank_score,
+        )
+        all_sources.append(src)
+        if cand.node_id in primary_routed:
+            generation_sources.append(src)
+
     generation_sources.sort(key=lambda s: s.rank_score, reverse=True)
     all_sources.sort(key=lambda s: s.rank_score, reverse=True)
 
-    # Synthesize answer using the primary routed evidence (optional per request)
     if req.use_llm:
-        answer = synthesizer.synthesize(query=req.query, sources=generation_sources)
+        answer = await asyncio.to_thread(
+            synthesizer.synthesize, query=req.query, sources=generation_sources
+        )
     else:
         answer = None
         logger.info("LLM synthesis skipped for query (use_llm=false)")
 
     # 5. Compute TASR feedback signals across all feedback targets.
-    #    The evidence is re-embedded coordinator-side from the returned chunk
-    #    text. A node's submitted `doc_embeddings` and self-reported `score` are
-    #    attacker-controlled, so trusting either lets a node inflate its own
-    #    relevance/consistency and stay at the top of the routing order.
     verified_embeddings: Dict[str, List[List[float]]] = {}
     for nid in feedback_targets:
         results = (node_results.get(nid) or {}).get("results", []) or []
@@ -241,11 +324,11 @@ def query(req: QueryRequest) -> QueryResponse:
             for chunk in results
             if str(chunk.get("content", "")).strip()
         ]
-        verified_embeddings[nid] = (
-            [list(map(float, vec)) for vec in embedder.embed_documents(contents)]
-            if contents
-            else []
-        )
+        if contents:
+            raw_vecs = await asyncio.to_thread(embedder.embed_documents, contents)
+            verified_embeddings[nid] = [list(map(float, vec)) for vec in raw_vecs]
+        else:
+            verified_embeddings[nid] = []
 
         mismatch = _embedding_mismatch(
             node_doc_embeddings.get(nid, []), verified_embeddings[nid]
@@ -275,9 +358,6 @@ def query(req: QueryRequest) -> QueryResponse:
     )
 
     # 6. Apply median-thresholded trust updates and persist by hardware fingerprint.
-    #    Clients whose declared domain is far from this query were dispatched only
-    #    to fill k_route slots, so they are excluded from scoring — otherwise they
-    #    are penalised for evidence they could not have had.
     eligible_targets: Optional[set] = None
     if tasr_router.min_query_affinity > 0:
         affinities = tasr_router.query_affinity(q_emb)
@@ -316,7 +396,6 @@ def query(req: QueryRequest) -> QueryResponse:
         sources=all_sources,
         routing_info=routing_info,
     )
-
 
 @router.post("/nodes/attest", response_model=AttestationResponse)
 def attest_node(req: AttestationRequest) -> AttestationResponse:

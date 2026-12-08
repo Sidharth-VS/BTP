@@ -15,6 +15,8 @@ from coordinator.app.verify import (
     build_cascade,
 )
 from shared.config import JudgeConfig, RerankConfig, VerifierConfig
+from coordinator.app.rerank import CrossEncoderReranker, Reranker, RerankResult, build_reranker
+
 
 
 def test_verdict_enum_values() -> None:
@@ -93,10 +95,12 @@ def test_build_cascade_returns_none_when_disabled() -> None:
     assert build_cascade(JudgeConfig()) is None
     assert build_cascade(VerifierConfig(enabled=False)) is None
 
+def test_factories_and_cascade_scaffold_behavior_when_enabled() -> None:
+    rr = build_reranker(RerankConfig(enabled=True))
+    assert isinstance(rr, CrossEncoderReranker)
 
-def test_factories_and_cascade_scaffold_raise_not_implemented_when_enabled() -> None:
     with pytest.raises(NotImplementedError):
-        build_reranker(RerankConfig(enabled=True))
+        build_reranker(RerankConfig(enabled=True, backend="onnx"))
     with pytest.raises(NotImplementedError):
         build_cascade(VerifierConfig(enabled=True))
 

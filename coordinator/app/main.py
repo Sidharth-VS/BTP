@@ -115,6 +115,7 @@ def main() -> None:
     # 0. Apply TASR hyperparameters from config.yaml before any node connects or
     #    request is served, so the values are not silently ignored.
     v1_endpoints.configure_tasr(cfg.tasr)
+    v1_endpoints.configure_judge()
 
     # 1. Build FlowerServer and register it globally BEFORE uvicorn starts
     from coordinator.app.flwr_server.admission import NodeAdmissionManager
