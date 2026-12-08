@@ -322,7 +322,30 @@ def test_raising_reranker_with_fail_open_falls_back_to_legacy(
     ]
     assert sources[0]["rank_score"] == pytest.approx(0.95)
 
+def test_raising_reranker_with_fail_open_false_returns_503(
+    query_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _BrokenReranker:
+        name = "broken"
 
+        def score(self, query: str, passages: list[str]) -> list[float]:
+            raise RuntimeError("model exploded")
+
+    cfg = JudgeConfig(
+        rerank={"enabled": True},
+        verifier={"fail_open": False},
+        ranking={"mode": "rerank"},
+    )
+    monkeypatch.setattr(endpoints, "judge_config", cfg)
+    monkeypatch.setattr(endpoints, "reranker", _BrokenReranker())
+
+    resp = query_client.post(
+        "/api/v1/query", json={"query": "finance question", "use_llm": False}
+    )
+    assert resp.status_code == 503
+
+
+    
 def test_lazy_reranker_is_cached_across_requests(
     query_client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
