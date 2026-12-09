@@ -33,7 +33,7 @@ def _minmax(logits: np.ndarray) -> np.ndarray:
     span = hi - lo
     if span <= 1e-12:
         return np.full_like(logits, 0.5, dtype=np.float64)
-    return (logits - lo) / span
+    return np.clip((logits - lo) / span, 0.0, 1.0)
 
 
 class CrossEncoderReranker:

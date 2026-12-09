@@ -299,6 +299,7 @@ async def query(req: QueryRequest) -> QueryResponse:
             node_id=cand.node_id,
             trust_score=cand.node_trust,
             rank_score=rank_score,
+            rerank_score=cand.rerank_score if rerank_succeeded else None,
         )
         all_sources.append(src)
         if cand.node_id in primary_routed:
