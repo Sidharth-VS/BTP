@@ -107,8 +107,16 @@ def test_factories_and_cascade_scaffold_behavior_when_enabled() -> None:
     assert isinstance(cascade, Cascade)
     assert [s.name for s in cascade.stages] == ["integrity", "outlier", "relevance_gate"]
 
-    with pytest.raises(NotImplementedError):
-        build_cascade(VerifierConfig(enabled=True, nli=NLIStageConfig(enabled=True)))
+    cascade_with_nli = build_cascade(
+        VerifierConfig(enabled=True, nli=NLIStageConfig(enabled=True))
+    )
+    assert isinstance(cascade_with_nli, Cascade)
+    assert [s.name for s in cascade_with_nli.stages] == [
+        "integrity",
+        "outlier",
+        "relevance_gate",
+        "nli",
+    ]
 
     empty_res = Cascade(stages=[], config=VerifierConfig()).run(
         "q", [], CascadeContext(config=VerifierConfig())

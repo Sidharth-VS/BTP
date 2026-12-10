@@ -58,6 +58,7 @@ class CascadeContext:
     config: VerifierConfig
     node_stats: Any = None
     all_candidates: list[Candidate] = field(default_factory=list)
+    accepted_candidates: list[Candidate] = field(default_factory=list)
     node_trust: dict[str, float] = field(default_factory=dict)
     node_centroids: dict[str, Any] = field(default_factory=dict)
     embedding_dim: int | None = None

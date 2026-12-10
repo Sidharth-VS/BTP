@@ -1,6 +1,8 @@
 """Cascaded verification runner coordinating Stages 0-3."""
 from __future__ import annotations
 
+import asyncio
+import inspect
 import logging
 import time
 
@@ -24,8 +26,77 @@ class Cascade:
         self.stages = stages
         self.config = config
 
-    def run(self,query: str,candidates: list[Candidate],ctx: CascadeContext,) -> CascadeResult:
-        """Execute configured stages in order and update node stats for trusted chunks."""
+    @staticmethod
+    def _apply_stage_outputs(
+        active: list[Candidate],
+        stage_outputs: dict[int, StageResult],
+        final_results: dict[int, StageResult],
+        observed_distances: dict[int, float],
+        accepted_ids: set[int],
+        ctx: CascadeContext,
+    ) -> list[Candidate]:
+        next_active: list[Candidate] = []
+        for cand in active:
+            res = stage_outputs.get(cand.idx)
+            if res is None:
+                # Missing output for a candidate is treated as a no-op pass-through.
+                next_active.append(cand)
+                continue
+
+            if res.features.get("flagged"):
+                ctx.flagged_indices.add(cand.idx)
+
+            dist = res.features.get("distance")
+            if dist is not None:
+                observed_distances[cand.idx] = float(dist)
+
+            final_results[cand.idx] = res
+            if res.verdict is Verdict.ACCEPT:
+                if cand.idx not in accepted_ids:
+                    accepted_ids.add(cand.idx)
+                    ctx.accepted_candidates.append(cand)
+            elif res.verdict is Verdict.UNCERTAIN:
+                next_active.append(cand)
+
+        return next_active
+
+    def _finalize(
+        self,
+        candidates: list[Candidate],
+        final_results: dict[int, StageResult],
+        observed_distances: dict[int, float],
+        stage_counts: dict[str, int],
+        timings_ms: dict[str, float],
+        ctx: CascadeContext,
+    ) -> CascadeResult:
+        # Ensure every input candidate has a final StageResult even if no stages ran
+        # or all stages failed open.
+        for cand in candidates:
+            if cand.idx not in final_results:
+                final_results[cand.idx] = StageResult(
+                    verdict=Verdict.UNCERTAIN,
+                    confidence=0.5,
+                    stage="cascade",
+                    reason="no_stage_verdict",
+                )
+
+        # Update node baseline statistics strictly with chunks that finished as
+        # ACCEPT or unflagged UNCERTAIN (never with REJECT or flagged UNCERTAIN).
+        self._commit_node_stats(candidates, final_results, observed_distances, ctx)
+
+        return CascadeResult(
+            results=final_results,
+            stage_counts=stage_counts,
+            timings_ms=timings_ms,
+        )
+
+    def run(
+        self,
+        query: str,
+        candidates: list[Candidate],
+        ctx: CascadeContext,
+    ) -> CascadeResult:
+        """Synchronously execute configured stages in order and update node stats."""
         stage_counts: dict[str, int] = {}
         timings_ms: dict[str, float] = {}
         final_results: dict[int, StageResult] = {}
@@ -42,6 +113,7 @@ class Cascade:
             )
 
         active: list[Candidate] = list(candidates)
+        accepted_ids: set[int] = {c.idx for c in ctx.accepted_candidates}
         fail_open = self.config.fail_open
 
         for stage in self.stages:
@@ -65,51 +137,99 @@ class Cascade:
                 )
                 if not fail_open:
                     raise
-                # Fail-open: treat stage as a no-op and forward active candidates unchanged.
                 continue
 
             timings_ms[stage.name] = (time.perf_counter() - t0) * 1000.0
+            active = self._apply_stage_outputs(
+                active,
+                stage_outputs,
+                final_results,
+                observed_distances,
+                accepted_ids,
+                ctx,
+            )
 
-            next_active: list[Candidate] = []
-            for cand in active:
-                res = stage_outputs.get(cand.idx)
-                if res is None:
-                    # Missing output for a candidate is treated as a no-op pass-through.
-                    next_active.append(cand)
-                    continue
+        return self._finalize(
+            candidates,
+            final_results,
+            observed_distances,
+            stage_counts,
+            timings_ms,
+            ctx,
+        )
 
-                if res.features.get("flagged"):
-                    ctx.flagged_indices.add(cand.idx)
+    async def arun(
+        self,
+        query: str,
+        candidates: list[Candidate],
+        ctx: CascadeContext,
+    ) -> CascadeResult:
+        """Asynchronously execute configured stages without blocking the event loop."""
+        stage_counts: dict[str, int] = {}
+        timings_ms: dict[str, float] = {}
+        final_results: dict[int, StageResult] = {}
+        observed_distances: dict[int, float] = {}
 
-                dist = res.features.get("distance")
-                if dist is not None:
-                    observed_distances[cand.idx] = float(dist)
+        if not candidates:
+            for stage in self.stages:
+                stage_counts[stage.name] = 0
+                timings_ms[stage.name] = 0.0
+            return CascadeResult(
+                results={},
+                stage_counts=stage_counts,
+                timings_ms=timings_ms,
+            )
 
-                final_results[cand.idx] = res
-                if res.verdict is Verdict.UNCERTAIN:
-                    next_active.append(cand)
+        active: list[Candidate] = list(candidates)
+        accepted_ids: set[int] = {c.idx for c in ctx.accepted_candidates}
+        fail_open = self.config.fail_open
 
-            active = next_active
+        for stage in self.stages:
+            if not active:
+                stage_counts[stage.name] = 0
+                timings_ms[stage.name] = 0.0
+                continue
 
-        # Ensure every input candidate has a final StageResult even if no stages ran
-        # or all stages failed open.
-        for cand in candidates:
-            if cand.idx not in final_results:
-                final_results[cand.idx] = StageResult(
-                    verdict=Verdict.UNCERTAIN,
-                    confidence=0.5,
-                    stage="cascade",
-                    reason="no_stage_verdict",
+            stage_counts[stage.name] = len(active)
+            t0 = time.perf_counter()
+            try:
+                arun_fn = getattr(stage, "arun", None)
+                if arun_fn is not None and inspect.iscoroutinefunction(arun_fn):
+                    stage_outputs = await arun_fn(query, active, ctx)
+                else:
+                    stage_outputs = await asyncio.to_thread(
+                        stage.run, query, active, ctx
+                    )
+            except Exception as exc:
+                timings_ms[stage.name] = (time.perf_counter() - t0) * 1000.0
+                logger.warning(
+                    "Verifier stage '%s' failed (fail_open=%s): %s",
+                    stage.name,
+                    fail_open,
+                    exc,
+                    exc_info=True,
                 )
+                if not fail_open:
+                    raise
+                continue
 
-        # Update node baseline statistics strictly with chunks that finished as
-        # ACCEPT or unflagged UNCERTAIN (never with REJECT or flagged UNCERTAIN).
-        self._commit_node_stats(candidates, final_results, observed_distances, ctx)
+            timings_ms[stage.name] = (time.perf_counter() - t0) * 1000.0
+            active = self._apply_stage_outputs(
+                active,
+                stage_outputs,
+                final_results,
+                observed_distances,
+                accepted_ids,
+                ctx,
+            )
 
-        return CascadeResult(
-            results=final_results,
-            stage_counts=stage_counts,
-            timings_ms=timings_ms,
+        return self._finalize(
+            candidates,
+            final_results,
+            observed_distances,
+            stage_counts,
+            timings_ms,
+            ctx,
         )
 
     @staticmethod

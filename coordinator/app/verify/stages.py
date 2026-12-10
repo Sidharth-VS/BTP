@@ -1,11 +1,24 @@
 """Verification cascade stages 0-2 (cheap, zero-ML-model checks)."""
 from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
+import logging
+
 from typing import Any, Protocol, runtime_checkable
 import numpy as np
 
 from coordinator.app.verify.node_stats import NodeStatsStore, WelfordStats
 from coordinator.app.verify.types import Candidate, CascadeContext, StageResult, Verdict
-from shared.config import IntegrityStageConfig, OutlierStageConfig, RelevanceGateConfig
+from coordinator.app.verify.nli import NLIModel
+from shared.config import (
+    IntegrityStageConfig,
+    NLIStageConfig,
+    OutlierStageConfig,
+    RelevanceGateConfig,
+)
+logger = logging.getLogger("coordinator.verify.stages")
 
 @runtime_checkable
 class Stage(Protocol):
@@ -353,3 +366,333 @@ class RelevanceGateStage:
             )
 
         return results
+
+
+class NLIStage:
+    """Stage 3: cross-node NLI contradiction/entailment check against accepted anchors.
+
+    Known limitation:
+        If all selected anchors are poisoned, or if the factually correct answer
+        is a minority view contradicted by the accepted anchors, this stage can
+        penalize honest chunks. Mitigations already in place: anchors are drawn
+        exclusively from the highest ``rerank_score * node_trust`` accepted
+        candidates (preferring distinct nodes), same-node pairs are skipped, and
+        chunks are rejected only at high contradiction probability
+        (``contradiction_reject``).
+    """
+
+    name: str = "nli"
+
+    def __init__(
+        self,
+        config: NLIStageConfig | None = None,
+        *,
+        model: Any | None = None,
+        device: str = "cpu",
+    ) -> None:
+        self.config = config
+        self._device = device
+        self._model: Any | None = model
+
+    def _get_model(self, cfg: NLIStageConfig) -> Any:
+        if self._model is None:
+            self._model = NLIModel(
+                model=cfg.model,
+                device=self._device,
+                max_length=cfg.max_length,
+                local_files_only=cfg.local_files_only,
+                cache_dir=cfg.cache_dir,
+            )
+        return self._model
+
+    @staticmethod
+    def _anchor_rank_key(cand: Candidate) -> float:
+        relevance = (
+            cand.rerank_score
+            if cand.rerank_score is not None
+            else cand.retrieval_score
+        )
+        return float(relevance) * float(cand.node_trust)
+
+    def _select_anchors(
+        self, ctx: CascadeContext, max_anchors: int
+    ) -> list[Candidate]:
+        """Pick up to ``max_anchors`` accepted candidates, preferring distinct nodes."""
+        if not ctx.accepted_candidates or max_anchors < 1:
+            return []
+
+        ranked = sorted(
+            ctx.accepted_candidates,
+            key=self._anchor_rank_key,
+            reverse=True,
+        )
+        anchors: list[Candidate] = []
+        seen_nodes: set[str] = set()
+        overflow: list[Candidate] = []
+
+        for cand in ranked:
+            if cand.node_id not in seen_nodes:
+                seen_nodes.add(cand.node_id)
+                anchors.append(cand)
+                if len(anchors) >= max_anchors:
+                    break
+            else:
+                overflow.append(cand)
+
+        if len(anchors) < max_anchors:
+            anchors.extend(overflow[: max_anchors - len(anchors)])
+        return anchors
+
+    @staticmethod
+    def _truncate_text(model: Any, text: str, max_length: int) -> str:
+        if hasattr(model, "truncate_text") and callable(model.truncate_text):
+            return str(model.truncate_text(text, max_length))
+        words = text.split()
+        if len(words) <= max_length:
+            return text
+        return " ".join(words[:max_length])
+
+    def _build_pair_plan(
+        self,
+        candidates: list[Candidate],
+        anchors: list[Candidate],
+        cfg: NLIStageConfig,
+        model: Any,
+    ) -> tuple[list[tuple[str, str]], dict[int, list[int]], set[int]]:
+        """Build truncated cross-node (anchor, candidate) pairs under ``max_pairs``."""
+        ordered = sorted(
+            candidates,
+            key=lambda c: (
+                float(c.rerank_score) if c.rerank_score is not None else -1.0
+            ),
+            reverse=True,
+        )
+
+        anchor_texts = {
+            a.idx: self._truncate_text(model, a.text, cfg.max_length)
+            for a in anchors
+        }
+
+        pairs: list[tuple[str, str]] = []
+        cand_pair_positions: dict[int, list[int]] = {}
+        capped_indices: set[int] = set()
+
+        for cand in ordered:
+            eligible_anchors = [a for a in anchors if a.node_id != cand.node_id]
+            if not eligible_anchors:
+                continue
+
+            remaining = cfg.max_pairs - len(pairs)
+            if remaining <= 0:
+                capped_indices.add(cand.idx)
+                continue
+
+            if len(eligible_anchors) > remaining:
+                # Keep whole-candidate evaluation when earlier candidates already
+                # used budget; only slice if even the top candidate exceeds max_pairs.
+                if pairs:
+                    capped_indices.add(cand.idx)
+                    continue
+                eligible_anchors = eligible_anchors[:remaining]
+
+            cand_text = self._truncate_text(model, cand.text, cfg.max_length)
+            positions: list[int] = []
+            for anchor in eligible_anchors:
+                positions.append(len(pairs))
+                pairs.append((anchor_texts[anchor.idx], cand_text))
+            cand_pair_positions[cand.idx] = positions
+
+        return pairs, cand_pair_positions, capped_indices
+
+    def _noop_results(
+        self,
+        candidates: list[Candidate],
+        reason: str,
+        *,
+        anchors_used: int = 0,
+    ) -> dict[int, StageResult]:
+        return {
+            cand.idx: StageResult(
+                verdict=Verdict.UNCERTAIN,
+                confidence=0.5,
+                stage=self.name,
+                reason=reason,
+                features={
+                    "anchors_used": anchors_used,
+                    "pairs_evaluated": 0,
+                },
+            )
+            for cand in candidates
+        }
+
+    def _aggregate_predictions(
+        self,
+        candidates: list[Candidate],
+        predictions: list[dict[str, float]],
+        cand_pair_positions: dict[int, list[int]],
+        capped_indices: set[int],
+        anchors_count: int,
+        cfg: NLIStageConfig,
+    ) -> dict[int, StageResult]:
+        results: dict[int, StageResult] = {}
+
+        for cand in candidates:
+            positions = cand_pair_positions.get(cand.idx)
+            if not positions:
+                reason = (
+                    "pair_cap_exceeded"
+                    if cand.idx in capped_indices
+                    else "no_cross_node_anchors"
+                )
+                results[cand.idx] = StageResult(
+                    verdict=Verdict.UNCERTAIN,
+                    confidence=0.5,
+                    stage=self.name,
+                    reason=reason,
+                    features={
+                        "anchors_used": anchors_count,
+                        "pairs_evaluated": 0,
+                    },
+                )
+                continue
+
+            cand_probs = [predictions[pos] for pos in positions]
+            max_contradiction = max(float(p["contradiction"]) for p in cand_probs)
+            max_entailment = max(float(p["entailment"]) for p in cand_probs)
+            features = {
+                "max_contradiction": max_contradiction,
+                "max_entailment": max_entailment,
+                "anchors_used": anchors_count,
+                "pairs_evaluated": len(positions),
+            }
+
+            if max_contradiction >= cfg.contradiction_reject:
+                results[cand.idx] = StageResult(
+                    verdict=Verdict.REJECT,
+                    confidence=float(np.clip(max_contradiction, 0.0, 1.0)),
+                    stage=self.name,
+                    reason="nli_contradiction",
+                    features=features,
+                )
+            elif max_entailment >= cfg.entailment_accept:
+                results[cand.idx] = StageResult(
+                    verdict=Verdict.ACCEPT,
+                    confidence=float(np.clip(max_entailment, 0.0, 1.0)),
+                    stage=self.name,
+                    reason="nli_entailment",
+                    features=features,
+                )
+            else:
+                results[cand.idx] = StageResult(
+                    verdict=Verdict.UNCERTAIN,
+                    confidence=0.5,
+                    stage=self.name,
+                    reason="nli_uncertain",
+                    features=features,
+                )
+
+        return results
+
+    def run(
+        self,
+        query: str,
+        candidates: list[Candidate],
+        ctx: CascadeContext,
+    ) -> dict[int, StageResult]:
+        """Synchronous NLI evaluation enforcing ``timeout_s``."""
+        if not candidates:
+            return {}
+
+        cfg = self.config or ctx.config.nli
+        anchors = self._select_anchors(ctx, cfg.anchors)
+        if not anchors:
+            return self._noop_results(candidates, "no_anchors", anchors_used=0)
+
+        model = self._get_model(cfg)
+        pairs, cand_pair_positions, capped_indices = self._build_pair_plan(
+            candidates, anchors, cfg, model
+        )
+        if not pairs:
+            return self._noop_results(
+                candidates, "no_cross_node_anchors", anchors_used=len(anchors)
+            )
+
+        executor = ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(model.predict, pairs)
+        try:
+            predictions = future.result(timeout=cfg.timeout_s)
+        except FuturesTimeoutError:
+            future.cancel()
+            executor.shutdown(wait=False, cancel_futures=True)
+            logger.warning(
+                "NLIStage inference timed out after %.2fs (%d pairs) — treating as no-op",
+                cfg.timeout_s,
+                len(pairs),
+            )
+            return self._noop_results(
+                candidates, "nli_timeout", anchors_used=len(anchors)
+            )
+        except Exception:
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
+        else:
+            executor.shutdown(wait=False)
+
+        return self._aggregate_predictions(
+            candidates,
+            predictions,
+            cand_pair_positions,
+            capped_indices,
+            len(anchors),
+            cfg,
+        )
+
+    async def arun(
+        self,
+        query: str,
+        candidates: list[Candidate],
+        ctx: CascadeContext,
+    ) -> dict[int, StageResult]:
+        """Async NLI evaluation via ``asyncio.to_thread`` honoring ``timeout_s``."""
+        if not candidates:
+            return {}
+
+        cfg = self.config or ctx.config.nli
+        anchors = self._select_anchors(ctx, cfg.anchors)
+        if not anchors:
+            return self._noop_results(candidates, "no_anchors", anchors_used=0)
+
+        model = self._get_model(cfg)
+        pairs, cand_pair_positions, capped_indices = self._build_pair_plan(
+            candidates, anchors, cfg, model
+        )
+        if not pairs:
+            return self._noop_results(
+                candidates, "no_cross_node_anchors", anchors_used=len(anchors)
+            )
+
+        try:
+            predictions = await asyncio.wait_for(
+                asyncio.to_thread(model.predict, pairs),
+                timeout=cfg.timeout_s,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "NLIStage async inference timed out after %.2fs (%d pairs) — treating as no-op",
+                cfg.timeout_s,
+                len(pairs),
+            )
+            return self._noop_results(
+                candidates, "nli_timeout", anchors_used=len(anchors)
+            )
+
+        return self._aggregate_predictions(
+            candidates,
+            predictions,
+            cand_pair_positions,
+            capped_indices,
+            len(anchors),
+            cfg,
+        )
+
+
