@@ -355,8 +355,8 @@ async def query(req: QueryRequest) -> QueryResponse:
                 embedding_dim=getattr(embedder, "dimension", None),
             )
             try:
-                cascade_result = await asyncio.to_thread(
-                    active_cascade.run, req.query, candidates, cascade_ctx
+                cascade_result = await active_cascade.arun(
+                    req.query, candidates, cascade_ctx
                 )
             except Exception as exc:
                 logger.warning(

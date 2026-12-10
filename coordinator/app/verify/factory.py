@@ -4,6 +4,7 @@ from __future__ import annotations
 from coordinator.app.verify.cascade import Cascade
 from coordinator.app.verify.stages import (
     IntegrityStage,
+    NLIStage,
     OutlierStage,
     RelevanceGateStage,
     Stage,
@@ -19,13 +20,12 @@ def build_cascade(config: JudgeConfig | VerifierConfig) -> Cascade | None:
 
     Returns:
         A configured ``Cascade`` instance, or ``None`` if ``verifier.enabled`` is False.
-
-    Raises:
-        NotImplementedError: If ``verifier.nli.enabled`` is True before Task 6.
     """
     verifier_cfg = config.verifier if isinstance(config, JudgeConfig) else config
     if not verifier_cfg.enabled:
         return None
+
+    device = config.rerank.device if isinstance(config, JudgeConfig) else "cpu"
 
     stages: list[Stage] = []
     if verifier_cfg.integrity.enabled:
@@ -35,8 +35,6 @@ def build_cascade(config: JudgeConfig | VerifierConfig) -> Cascade | None:
     if verifier_cfg.relevance_gate.enabled:
         stages.append(RelevanceGateStage(verifier_cfg.relevance_gate))
     if verifier_cfg.nli.enabled:
-        raise NotImplementedError(
-            "NLIStage is scheduled for Task 6; set verifier.nli.enabled to false."
-        )
+        stages.append(NLIStage(verifier_cfg.nli, device=device))
 
     return Cascade(stages=stages, config=verifier_cfg)
