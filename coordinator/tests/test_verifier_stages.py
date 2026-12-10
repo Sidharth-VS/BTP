@@ -35,7 +35,6 @@ from shared.config import (
 )
 from tests.mocks.malicious_node import POISONED_PAYLOADS, MaliciousNodeClient
 
-
 def _make_candidate(
     idx: int = 0,
     text: str = "valid clinical evidence chunk",
@@ -59,11 +58,9 @@ def _make_candidate(
         rerank_score=rerank_score,
     )
 
-
 # ---------------------------------------------------------------------------
 # WelfordStats & NodeStatsStore persistence tests
 # ---------------------------------------------------------------------------
-
 
 def test_welford_stats_matches_numpy_and_rejects_non_finite() -> None:
     samples = [0.05, 0.08, 0.11, 0.09, 0.12, 0.07, 0.10]
@@ -80,7 +77,6 @@ def test_welford_stats_matches_numpy_and_rejects_non_finite() -> None:
     with pytest.raises(ValueError):
         stat.update(float("inf"))
 
-
 def test_node_stats_store_persists_and_reloads_from_json(tmp_path: Path) -> None:
     stats_file = tmp_path / "verifier_node_stats.json"
     store = NodeStatsStore(persist_path=str(stats_file))
@@ -96,11 +92,9 @@ def test_node_stats_store_persists_and_reloads_from_json(tmp_path: Path) -> None
     assert stat_b.count == 1
     assert stat_b.mean == pytest.approx(0.35)
 
-
 # ---------------------------------------------------------------------------
 # Stage 0: IntegrityStage tests
 # ---------------------------------------------------------------------------
-
 
 @pytest.mark.parametrize(
     ("name", "candidate", "expected_reason"),
@@ -172,7 +166,6 @@ def test_integrity_stage_rejects_each_invalid_condition(
     if expected_reason == "embedding_cosine_below_threshold":
         assert res.features["cosine"] == pytest.approx(0.0)
 
-
 def test_integrity_stage_passes_good_candidate_with_cosine_feature() -> None:
     cfg = VerifierConfig(
         enabled=True,
@@ -187,17 +180,14 @@ def test_integrity_stage_passes_good_candidate_with_cosine_feature() -> None:
     assert res.stage == "integrity"
     assert res.features["cosine"] > 0.98
 
-
 # ---------------------------------------------------------------------------
 # Stage 1: OutlierStage tests
 # ---------------------------------------------------------------------------
-
 
 def _warm_store(node_id: str, distances: list[float]) -> NodeStatsStore:
     store = NodeStatsStore(persist_path=None)
     store.update_batch([(node_id, d) for d in distances], persist=False)
     return store
-
 
 def test_outlier_stage_near_flagged_and_far_chunks() -> None:
     # Mean ~ 0.10, std ~ 0.01 over 32 samples
@@ -252,7 +242,6 @@ def test_outlier_stage_near_flagged_and_far_chunks() -> None:
     assert out[2].confidence == pytest.approx(expected_conf)
     assert out[2].features["z"] > 4.0
 
-
 def test_outlier_stage_never_rejects_below_min_samples() -> None:
     # Only 5 samples (< min_samples=30), tight distribution
     store = _warm_store("node-1", [0.01, 0.011, 0.009, 0.01, 0.01])
@@ -275,7 +264,6 @@ def test_outlier_stage_never_rejects_below_min_samples() -> None:
     assert "z" in res.features and res.features["z"] > 4.0
     assert 0 not in ctx.flagged_indices
 
-
 def test_outlier_stage_supports_multi_centroid_profile() -> None:
     store = _warm_store("node-1", [0.05, 0.06, 0.04, 0.05] * 8)
     cfg = VerifierConfig(enabled=True, outlier=OutlierStageConfig(min_samples=30))
@@ -292,11 +280,9 @@ def test_outlier_stage_supports_multi_centroid_profile() -> None:
     assert res.verdict is Verdict.UNCERTAIN
     assert res.features["distance"] == pytest.approx(0.0)
 
-
 # ---------------------------------------------------------------------------
 # Stage 2: RelevanceGateStage tests
 # ---------------------------------------------------------------------------
-
 
 def test_relevance_gate_three_bands_flagged_suppression_and_none_noop() -> None:
     cfg = VerifierConfig(
@@ -332,11 +318,9 @@ def test_relevance_gate_three_bands_flagged_suppression_and_none_noop() -> None:
     assert out[4].verdict is Verdict.UNCERTAIN
     assert out[4].reason == "no_rerank_score"
 
-
 # ---------------------------------------------------------------------------
 # Cascade runner tests (short-circuit spy, stats discipline, fail_open)
 # ---------------------------------------------------------------------------
-
 
 class _SpyStage:
     def __init__(self, name: str = "spy") -> None:
@@ -351,7 +335,6 @@ class _SpyStage:
             c.idx: StageResult(verdict=Verdict.UNCERTAIN, confidence=0.5, stage=self.name)
             for c in candidates
         }
-
 
 def test_cascade_short_circuits_rejected_and_accepted_chunks_verified_by_spy() -> None:
     cfg = VerifierConfig(enabled=True)
@@ -373,7 +356,6 @@ def test_cascade_short_circuits_rejected_and_accepted_chunks_verified_by_spy() -
         node_centroids={"node-1": [1.0, 0.0]},
         embedding_dim=2,
     )
-
     cands = [
         _make_candidate(idx=0, text="", rerank_score=0.95),  # rejected at integrity
         _make_candidate(idx=1, rerank_score=0.92),           # accepted at relevance_gate
@@ -382,7 +364,6 @@ def test_cascade_short_circuits_rejected_and_accepted_chunks_verified_by_spy() -
     ]
 
     result = cascade.run("query", cands, ctx)
-
     assert result.results[0].verdict is Verdict.REJECT
     assert result.results[0].stage == "integrity"
     assert result.results[1].verdict is Verdict.ACCEPT
@@ -401,10 +382,8 @@ def test_cascade_short_circuits_rejected_and_accepted_chunks_verified_by_spy() -
         "after_relevance": 1,
     }
     assert all(ms >= 0.0 for ms in result.timings_ms.values())
-
     # Stats updated ONLY for idx=1 (ACCEPT) and idx=3 (unflagged UNCERTAIN), never idx=0 or idx=2
     assert store.get("node-1").count == 2
-
 
 def test_cascade_rejected_and_flagged_chunks_do_not_update_node_stats() -> None:
     base_distances = [0.09, 0.10, 0.11, 0.10] * 8
@@ -448,7 +427,6 @@ def test_cascade_rejected_and_flagged_chunks_do_not_update_node_stats() -> None:
     assert store.get("node-1").count == initial_count
     assert store.get("node-1").mean == pytest.approx(initial_mean)
 
-
 def test_cascade_fail_open_vs_fail_closed_on_stage_exception() -> None:
     class _ExplodingStage:
         name = "exploding"
@@ -476,11 +454,9 @@ def test_cascade_fail_open_vs_fail_closed_on_stage_exception() -> None:
             "q", [cand], CascadeContext(config=cfg_closed)
         )
 
-
 # ---------------------------------------------------------------------------
 # In-process acceptance tests with tests/mocks/malicious_node.py (no Docker)
 # ---------------------------------------------------------------------------
-
 
 class _TopicEmbedder:
     """Deterministic 4-D embedder separating medical text from off-topic poisoned text."""
@@ -521,7 +497,6 @@ class _TopicEmbedder:
         self.embed_documents_calls += 1
         return [self._embed_one(t) for t in texts]
 
-
 class _FakeAdmission:
     def get_fingerprint_for_node(self, node_id: str) -> str | None:
         return None
@@ -532,14 +507,12 @@ class _FakeAdmission:
     def save_fingerprint_trust_state(self, fp: str, state: dict[str, Any]) -> None:
         pass
 
-
 class _FakeBroker:
     def __init__(self, nodes_payload: dict[str, Any]) -> None:
         self._payload = {"nodes": nodes_payload}
 
     def submit_query(self, **kwargs: Any) -> dict[str, Any]:
         return self._payload
-
 
 class _FakeFlowerServer:
     def __init__(self, registry: dict[str, Any], nodes_payload: dict[str, Any]) -> None:
@@ -549,7 +522,6 @@ class _FakeFlowerServer:
 
     def get_node_registry(self) -> dict[str, Any]:
         return self._registry
-
 
 def _build_malicious_node_payload(
     embedder: _TopicEmbedder, *, spoof_returned_embeddings: bool = False
@@ -592,7 +564,6 @@ def _build_malicious_node_payload(
         "doc_embeddings": returned_embs,
     }
     return registry_entry, node_payload
-
 
 def test_acceptance_malicious_node_garbage_rejected_at_outlier_stage_in_process(
     monkeypatch: pytest.MonkeyPatch,
@@ -691,7 +662,6 @@ def test_acceptance_malicious_node_garbage_rejected_at_outlier_stage_in_process(
     assert stats_store.get("node-honest").count == 1
     # Re-embedding ran once per node (2 nodes), shared with TASR feedback (no double embedding)
     assert coord_embedder.embed_documents_calls == 2
-
 
 def test_acceptance_malicious_node_spoofed_embeddings_rejected_at_integrity_stage(
     monkeypatch: pytest.MonkeyPatch,

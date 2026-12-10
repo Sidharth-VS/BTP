@@ -3,12 +3,10 @@
 import json
 import logging
 import time
-
 from coordinator.app.flwr_server.admission import NodeAdmissionManager
 from coordinator.app.flwr_server.client_manager import LoggingClientManager
 
 FINGERPRINT = "a" * 64
-
 
 class FakeProxy:
     def __init__(self, cid: str, props: dict) -> None:
@@ -18,12 +16,10 @@ class FakeProxy:
     def get_properties(self, ins, timeout=None, group_id=0):
         return type("Response", (), {"properties": self._props})()
 
-
 class FakeStrategy:
     def __init__(self, admission_manager: NodeAdmissionManager) -> None:
         self.admission_manager = admission_manager
         self._node_registry: dict = {}
-
 
 def make_props(node_id: str, started_at: float) -> dict:
     return {
@@ -43,7 +39,6 @@ def make_props(node_id: str, started_at: float) -> dict:
         ),
         "centroid": json.dumps([0.1] * 384),
     }
-
 
 def test_grpc_registration_latency_logged_once_per_node_boot(tmp_path, caplog):
     """First appearance in the live registry is timed; a reconnect is not

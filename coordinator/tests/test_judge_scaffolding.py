@@ -1,8 +1,6 @@
 """Unit tests for Task 2 scaffolding: types, protocols, and disabled factories."""
 from __future__ import annotations
-
 import pytest
-
 from coordinator.app.rerank import Reranker, RerankResult, build_reranker
 from coordinator.app.verify import (
     Candidate,
@@ -18,13 +16,10 @@ from shared.config import JudgeConfig, RerankConfig, VerifierConfig
 from shared.config import NLIStageConfig, RerankConfig, VerifierConfig
 from coordinator.app.rerank import CrossEncoderReranker, Reranker, RerankResult, build_reranker
 
-
-
 def test_verdict_enum_values() -> None:
     assert Verdict.ACCEPT.value == "accept"
     assert Verdict.REJECT.value == "reject"
     assert Verdict.UNCERTAIN.value == "uncertain"
-
 
 def test_candidate_and_stage_result_defaults() -> None:
     cand = Candidate(
@@ -50,7 +45,6 @@ def test_candidate_and_stage_result_defaults() -> None:
     )
     assert cascade_res.results[0].verdict is Verdict.UNCERTAIN
 
-
 def test_cascade_context_and_rerank_result_defaults() -> None:
     ctx = CascadeContext(config=VerifierConfig())
     assert ctx.node_stats is None
@@ -60,7 +54,6 @@ def test_cascade_context_and_rerank_result_defaults() -> None:
 
     rr = RerankResult(index=0, score=0.75)
     assert rr.text == ""
-
 
 def test_protocols_runtime_checkable() -> None:
     class _DummyReranker:
@@ -86,11 +79,9 @@ def test_protocols_runtime_checkable() -> None:
     assert isinstance(_DummyReranker(), Reranker)
     assert isinstance(_DummyStage(), Stage)
 
-
 def test_build_reranker_returns_none_when_disabled() -> None:
     assert build_reranker(JudgeConfig()) is None
     assert build_reranker(RerankConfig(enabled=False)) is None
-
 
 def test_build_cascade_returns_none_when_disabled() -> None:
     assert build_cascade(JudgeConfig()) is None

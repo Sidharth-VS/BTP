@@ -30,11 +30,9 @@ LEGACY_ROUTING_KEYS = {
     "failed_nodes",
 }
 
-
 # ---------------------------------------------------------------------------
 # Schema-level serialization tests
 # ---------------------------------------------------------------------------
-
 
 def test_source_result_omits_judge_fields_when_none() -> None:
     src = SourceResult(
@@ -50,7 +48,6 @@ def test_source_result_omits_judge_fields_when_none() -> None:
 
     parsed = json.loads(src.model_dump_json())
     assert set(parsed.keys()) == LEGACY_SOURCE_KEYS
-
 
 def test_source_result_includes_populated_judge_fields_including_zero() -> None:
     src = SourceResult(
@@ -70,7 +67,6 @@ def test_source_result_includes_populated_judge_fields_including_zero() -> None:
     assert dumped["verdict"] == "accept"
     assert dumped["verifier_confidence"] == 0.0
     assert dumped["stage_exited"] == "relevance_gate"
-
 
 def test_routing_info_omits_verifier_when_none_and_includes_when_set() -> None:
     legacy_info = RoutingInfo(
@@ -98,7 +94,6 @@ def test_routing_info_omits_verifier_when_none_and_includes_when_set() -> None:
     parsed = json.loads(verified_info.model_dump_json())
     assert parsed["verifier"] == verifier_summary
 
-
 def test_query_response_preserves_null_answer_while_omitting_unset_judge_fields() -> None:
     resp = QueryResponse(
         answer=None,
@@ -119,11 +114,9 @@ def test_query_response_preserves_null_answer_while_omitting_unset_judge_fields(
     assert set(parsed["sources"][0].keys()) == LEGACY_SOURCE_KEYS
     assert "verifier" not in parsed["routing_info"]
 
-
 # ---------------------------------------------------------------------------
 # Endpoint-level tests (/api/v1/query)
 # ---------------------------------------------------------------------------
-
 
 class _StubModel:
     def __init__(self, logits_by_text: dict[str, float]) -> None:
@@ -131,7 +124,6 @@ class _StubModel:
 
     def predict(self, pairs: list[tuple[str, str]], **kwargs: Any) -> list[float]:
         return [self._logits[passage] for _, passage in pairs]
-
 
 class _FakeAdmission:
     def get_fingerprint_for_node(self, node_id: str) -> str | None:
@@ -143,14 +135,12 @@ class _FakeAdmission:
     def save_fingerprint_trust_state(self, fp: str, state: dict[str, Any]) -> None:
         pass
 
-
 class _FakeBroker:
     def __init__(self, nodes_payload: dict[str, Any]) -> None:
         self._payload = {"nodes": nodes_payload}
 
     def submit_query(self, **kwargs: Any) -> dict[str, Any]:
         return self._payload
-
 
 class _FakeFlowerServer:
     def __init__(self, registry: dict[str, Any], nodes_payload: dict[str, Any]) -> None:
@@ -161,7 +151,6 @@ class _FakeFlowerServer:
     def get_node_registry(self) -> dict[str, Any]:
         return self._registry
 
-
 class _FakeEmbedder:
     dimension = 2
 
@@ -170,7 +159,6 @@ class _FakeEmbedder:
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         return [[1.0, 0.0] for _ in texts]
-
 
 @pytest.fixture
 def schema_client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
@@ -214,7 +202,6 @@ def schema_client(monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setattr(endpoints, "reranker", None)
     return client
 
-
 def test_endpoint_omits_all_judge_fields_when_features_disabled(
     schema_client: TestClient,
 ) -> None:
@@ -228,7 +215,6 @@ def test_endpoint_omits_all_judge_fields_when_features_disabled(
     assert set(body["routing_info"].keys()) == LEGACY_ROUTING_KEYS
     for src in body["sources"]:
         assert set(src.keys()) == LEGACY_SOURCE_KEYS
-
 
 @pytest.mark.parametrize("ranking_mode", ["rerank", "legacy"])
 def test_endpoint_emits_rerank_score_only_when_rerank_enabled(
@@ -262,7 +248,6 @@ def test_endpoint_emits_rerank_score_only_when_rerank_enabled(
         assert "verifier_confidence" not in src
         assert "stage_exited" not in src
 
-
 def test_endpoint_omits_rerank_score_on_fail_open_fallback(
     schema_client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -287,7 +272,6 @@ def test_endpoint_omits_rerank_score_on_fail_open_fallback(
     assert resp.status_code == 200
     for src in resp.json()["sources"]:
         assert set(src.keys()) == LEGACY_SOURCE_KEYS
-
 
 def test_openapi_schema_exposes_source_and_routing_properties() -> None:
     app = FastAPI()
