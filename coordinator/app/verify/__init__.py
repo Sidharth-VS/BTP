@@ -1,7 +1,13 @@
-"""Coordinator-side cascaded evidence verifier package."""
+"""Coordinator-side cascaded evidence verification package."""
 from coordinator.app.verify.cascade import Cascade
 from coordinator.app.verify.factory import build_cascade
-from coordinator.app.verify.stages import Stage
+from coordinator.app.verify.node_stats import NodeStatsStore, WelfordStats
+from coordinator.app.verify.stages import (
+    IntegrityStage,
+    OutlierStage,
+    RelevanceGateStage,
+    Stage,
+)
 from coordinator.app.verify.types import (
     Candidate,
     CascadeContext,
@@ -15,8 +21,13 @@ __all__ = [
     "Cascade",
     "CascadeContext",
     "CascadeResult",
+    "IntegrityStage",
+    "NodeStatsStore",
+    "OutlierStage",
+    "RelevanceGateStage",
     "Stage",
     "StageResult",
     "Verdict",
+    "WelfordStats",
     "build_cascade",
 ]

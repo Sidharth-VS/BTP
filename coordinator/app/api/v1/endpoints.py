@@ -35,7 +35,15 @@ from shared.schemas.common import (
 )
 import asyncio
 from coordinator.app.rerank import Reranker, build_reranker
-from coordinator.app.verify.types import Candidate
+from coordinator.app.verify import (
+    Candidate,
+    Cascade,
+    CascadeContext,
+    CascadeResult,
+    NodeStatsStore,
+    Verdict,
+    build_cascade,
+)
 from shared.config import JudgeConfig, load_judge_config
 
 
@@ -113,6 +121,9 @@ def configure_tasr(tasr_config: Optional[Mapping[str, Any]] = None) -> TrustAwar
 # Default judge configuration (all new features OFF — Ground Rule 2).
 judge_config: JudgeConfig = JudgeConfig()
 reranker: Optional[Reranker] = None
+verifier_cascade: Optional[Cascade] = None
+verifier_node_stats: Optional[NodeStatsStore] = None
+
 
 def configure_judge(config: Optional[JudgeConfig] = None) -> JudgeConfig:
     """Load judge configuration and initialize enabled components.
@@ -121,10 +132,16 @@ def configure_judge(config: Optional[JudgeConfig] = None) -> JudgeConfig:
     ``coordinator/judge_config.yaml`` (falling back to all-OFF defaults if
     the file is absent).
     """
-    global judge_config, reranker
+    global judge_config, reranker, verifier_cascade, verifier_node_stats
 
     judge_config = config if config is not None else load_judge_config()
     reranker = build_reranker(judge_config)
+    verifier_cascade = build_cascade(judge_config)
+    verifier_node_stats = (
+        NodeStatsStore(persist_path=judge_config.verifier.node_stats_path)
+        if judge_config.verifier.enabled
+        else None
+    )
     logger.info(
         "Judge configured (rerank=%s, verifier=%s, ranking=%s)",
         judge_config.rerank.enabled,
@@ -132,7 +149,6 @@ def configure_judge(config: Optional[JudgeConfig] = None) -> JudgeConfig:
         judge_config.ranking.mode,
     )
     return judge_config
-
 
 def _embedding_mismatch(claimed: Any, recomputed: Any) -> Optional[float]:
     """Mean cosine between a node's claimed evidence embeddings and the
@@ -149,10 +165,9 @@ def _embedding_mismatch(claimed: Any, recomputed: Any) -> Optional[float]:
         return None
     return float(np.mean((a[valid] * b[valid]).sum(axis=1) / denom[valid]))
 
-
 @router.post("/query", response_model=QueryResponse)
 async def query(req: QueryRequest) -> QueryResponse:
-    global reranker
+    global reranker, verifier_cascade, verifier_node_stats
     flower = get_flower_server()
 
     # 1. Register newly detected nodes into TASR state
@@ -214,7 +229,35 @@ async def query(req: QueryRequest) -> QueryResponse:
 
     node_results: Dict[str, Any] = result.get("nodes", {})
 
-    # 4. Build merged candidates, optionally rerank, then rank & synthesize
+    # 4a. Compute coordinator-side recomputed embeddings once and share between
+    #     the verifier cascade (Integrity/Outlier) and TASR feedback (Step 5).
+    verified_embeddings: Dict[str, List[List[float]]] = {}
+    chunk_recomputed_embeddings: Dict[tuple[str, int], List[float]] = {}
+
+    nodes_to_embed = list(feedback_targets)
+    if judge_config.verifier.enabled:
+        for nid in node_results:
+            if nid not in nodes_to_embed:
+                nodes_to_embed.append(nid)
+
+    for nid in nodes_to_embed:
+        results = (node_results.get(nid) or {}).get("results", []) or []
+        non_empty_pairs = [
+            (chunk_idx, str(chunk.get("content", "")).strip())
+            for chunk_idx, chunk in enumerate(results)
+            if str(chunk.get("content", "")).strip()
+        ]
+        if non_empty_pairs:
+            contents = [text for _, text in non_empty_pairs]
+            raw_vecs = await asyncio.to_thread(embedder.embed_documents, contents)
+            vecs = [list(map(float, vec)) for vec in raw_vecs]
+            verified_embeddings[nid] = vecs
+            for (chunk_idx, _), vec in zip(non_empty_pairs, vecs):
+                chunk_recomputed_embeddings[(str(nid), chunk_idx)] = vec
+        else:
+            verified_embeddings[nid] = []
+
+    # 4b. Build merged candidates, optionally rerank, optionally verify, then rank & synthesize
     node_doc_embeddings: Dict[str, List[List[float]]] = {}
     candidates: List[Candidate] = []
 
@@ -237,6 +280,9 @@ async def query(req: QueryRequest) -> QueryResponse:
                     node_trust=current_trust,
                     retrieval_score=float(chunk.get("score") or 0.0),
                     returned_embedding=returned_emb,
+                    recomputed_embedding=chunk_recomputed_embeddings.get(
+                        (str(node_id), chunk_idx)
+                    ),
                     metadata=dict(chunk.get("metadata") or {}),
                 )
             )
@@ -278,6 +324,53 @@ async def query(req: QueryRequest) -> QueryResponse:
                         detail=f"Reranker failed: {exc}",
                     ) from exc
 
+    # Optional cascaded verification (Stages 0-2; Stage 3 NLI added in Task 6)
+    cascade_result: Optional[CascadeResult] = None
+    if judge_config.verifier.enabled:
+        if verifier_cascade is None:
+            verifier_cascade = build_cascade(judge_config)
+        if verifier_node_stats is None:
+            verifier_node_stats = NodeStatsStore(
+                persist_path=judge_config.verifier.node_stats_path
+            )
+        active_cascade = verifier_cascade
+
+        if active_cascade is not None:
+            node_centroids: Dict[str, Any] = {}
+            node_trust_map: Dict[str, float] = {}
+            for nid in node_results:
+                node_trust_map[nid] = float(tasr_router.compute_trust_weight(nid))
+                profile = tasr_router.profile_centroids.get(nid)
+                if profile is not None and len(profile) > 0:
+                    node_centroids[nid] = profile
+                elif nid in tasr_router.centroids:
+                    node_centroids[nid] = tasr_router.centroids[nid]
+
+            cascade_ctx = CascadeContext(
+                config=judge_config.verifier,
+                node_stats=verifier_node_stats,
+                all_candidates=candidates,
+                node_trust=node_trust_map,
+                node_centroids=node_centroids,
+                embedding_dim=getattr(embedder, "dimension", None),
+            )
+            try:
+                cascade_result = await asyncio.to_thread(
+                    active_cascade.run, req.query, candidates, cascade_ctx
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Verifier cascade failed (fail_open=%s): %s",
+                    judge_config.verifier.fail_open,
+                    exc,
+                )
+                cascade_result = None
+                if not judge_config.verifier.fail_open:
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=f"Verifier failed: {exc}",
+                    ) from exc
+
     use_rerank_ranking = (
         judge_config.ranking.mode == "rerank"
         and rerank_succeeded
@@ -286,7 +379,14 @@ async def query(req: QueryRequest) -> QueryResponse:
 
     all_sources: List[SourceResult] = []
     generation_sources: List[SourceResult] = []
+    rejected_count = 0
+
     for cand in candidates:
+        vres = cascade_result.results.get(cand.idx) if cascade_result is not None else None
+        if vres is not None and vres.verdict is Verdict.REJECT:
+            rejected_count += 1
+            continue
+
         if use_rerank_ranking and cand.rerank_score is not None:
             rank_score = max(cand.rerank_score * cand.node_trust, 0.0)
         else:
@@ -300,6 +400,9 @@ async def query(req: QueryRequest) -> QueryResponse:
             trust_score=cand.node_trust,
             rank_score=rank_score,
             rerank_score=cand.rerank_score if rerank_succeeded else None,
+            verdict=vres.verdict.value if vres is not None else None,
+            verifier_confidence=vres.confidence if vres is not None else None,
+            stage_exited=vres.stage if vres is not None else None,
         )
         all_sources.append(src)
         if cand.node_id in primary_routed:
@@ -316,23 +419,10 @@ async def query(req: QueryRequest) -> QueryResponse:
         answer = None
         logger.info("LLM synthesis skipped for query (use_llm=false)")
 
-    # 5. Compute TASR feedback signals across all feedback targets.
-    verified_embeddings: Dict[str, List[List[float]]] = {}
+    # 5. Compute TASR feedback signals across all feedback targets (reusing verified_embeddings).
     for nid in feedback_targets:
-        results = (node_results.get(nid) or {}).get("results", []) or []
-        contents = [
-            str(chunk.get("content", "")).strip()
-            for chunk in results
-            if str(chunk.get("content", "")).strip()
-        ]
-        if contents:
-            raw_vecs = await asyncio.to_thread(embedder.embed_documents, contents)
-            verified_embeddings[nid] = [list(map(float, vec)) for vec in raw_vecs]
-        else:
-            verified_embeddings[nid] = []
-
         mismatch = _embedding_mismatch(
-            node_doc_embeddings.get(nid, []), verified_embeddings[nid]
+            node_doc_embeddings.get(nid, []), verified_embeddings.get(nid, [])
         )
         if mismatch is not None and mismatch < EMBEDDING_MATCH_TOLERANCE:
             logger.warning(
@@ -348,7 +438,7 @@ async def query(req: QueryRequest) -> QueryResponse:
     node_trust_rel: Dict[str, float] = {}
 
     for nid in feedback_targets:
-        docs = verified_embeddings[nid]
+        docs = verified_embeddings.get(nid, [])
         f_rel[nid] = TASRFeedbackEngine.calculate_relevance(q_emb, docs)
         centroids = tasr_router.profile_centroids.get(nid)
         f_cons[nid] = TASRFeedbackEngine.calculate_consistency(q_emb, centroids, docs)
@@ -384,12 +474,21 @@ async def query(req: QueryRequest) -> QueryResponse:
     selected_nodes = list(node_results.keys())
     routing_strategy = RoutingStrategy.TASR if primary_routed else RoutingStrategy.BROADCAST
 
+    verifier_telemetry: Optional[Dict[str, Any]] = None
+    if cascade_result is not None:
+        verifier_telemetry = {
+            "stage_counts": dict(cascade_result.stage_counts),
+            "timings_ms": dict(cascade_result.timings_ms),
+            "rejected_count": rejected_count,
+        }
+
     routing_info = RoutingInfo(
         strategy_used=routing_strategy,
         selected_nodes=selected_nodes,
         trust_scores=current_trust_map,
         total_nodes_queried=len(selected_nodes),
         failed_nodes=[],
+        verifier=verifier_telemetry,
     )
 
     return QueryResponse(
