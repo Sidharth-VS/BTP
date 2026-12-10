@@ -1,15 +1,12 @@
 """Unit, cascade-spy, endpoint, and slow real-model tests for Task 6 (NLIStage)."""
 from __future__ import annotations
-
 import asyncio
 import time
 from types import SimpleNamespace
 from typing import Any
-
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-
 from coordinator.app.api.v1 import endpoints
 from coordinator.app.rerank import CrossEncoderReranker
 from coordinator.app.tasr.router import TrustAwareRouter
@@ -27,7 +24,6 @@ from coordinator.app.verify import (
     Verdict,
 )
 from shared.config import JudgeConfig, NLIStageConfig, RelevanceGateConfig, VerifierConfig
-
 
 def _make_candidate(
     idx: int,
@@ -50,7 +46,6 @@ def _make_candidate(
         recomputed_embedding=vec,
         rerank_score=rerank_score,
     )
-
 
 class _StubNLIModel:
     """Controlled-probability NLI stub keyed by (premise, hypothesis) or hypothesis text."""
@@ -80,11 +75,9 @@ class _StubNLIModel:
                 out.append({"contradiction": 0.1, "entailment": 0.1, "neutral": 0.8})
         return out
 
-
 # ---------------------------------------------------------------------------
 # NLIModel wrapper & dynamic id2label tests
 # ---------------------------------------------------------------------------
-
 
 def test_nli_model_reads_non_default_id2label_and_computes_softmax() -> None:
     """Non-default label order: {0: NEUTRAL, 1: CONTRADICTION, 2: ENTAILMENT}."""
@@ -139,7 +132,6 @@ def test_nli_model_rejects_missing_or_incomplete_id2label() -> None:
     with pytest.raises(ValueError, match="missing canonical labels"):
         NLIModel(_model_instance=bad_model)
 
-
 def test_nli_model_empty_input_does_not_load_weights(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -151,11 +143,9 @@ def test_nli_model_empty_input_does_not_load_weights(
     assert wrapper.predict([]) == []
     assert wrapper._model is None
 
-
 # ---------------------------------------------------------------------------
 # NLIStage unit tests
 # ---------------------------------------------------------------------------
-
 
 def test_nli_stage_verdicts_contradiction_entailment_uncertain_and_precedence() -> None:
     anchor_a = _make_candidate(0, "anchor A", "node-a", rerank_score=0.95, node_trust=1.0)
@@ -204,13 +194,10 @@ def test_nli_stage_verdicts_contradiction_entailment_uncertain_and_precedence() 
     assert out[2].verdict is Verdict.REJECT
     assert out[2].confidence == pytest.approx(0.91)
     assert out[2].stage == "nli"
-
     assert out[3].verdict is Verdict.ACCEPT
     assert out[3].confidence == pytest.approx(0.85)
-
     assert out[4].verdict is Verdict.UNCERTAIN
     assert out[4].confidence == pytest.approx(0.5)
-
     assert out[5].verdict is Verdict.REJECT
     assert out[5].confidence == pytest.approx(0.85)
     assert out[5].features["max_contradiction"] == pytest.approx(0.85)
@@ -220,7 +207,6 @@ def test_nli_stage_verdicts_contradiction_entailment_uncertain_and_precedence() 
 def test_nli_stage_skips_same_node_pairs() -> None:
     anchor_a = _make_candidate(0, "anchor from A", "node-a", rerank_score=0.95)
     anchor_b = _make_candidate(1, "anchor from B", "node-b", rerank_score=0.90)
-
     cand_from_a = _make_candidate(2, "chunk from A", "node-a", rerank_score=0.60)
     cand_from_c = _make_candidate(3, "chunk from C", "node-c", rerank_score=0.55)
 
@@ -253,7 +239,6 @@ def test_nli_stage_skips_same_node_pairs() -> None:
     assert out_same[2].verdict is Verdict.UNCERTAIN
     assert out_same[2].reason == "no_cross_node_anchors"
 
-
 def test_nli_stage_no_anchors_is_noop_and_never_calls_model() -> None:
     stub = _StubNLIModel()
     cfg = VerifierConfig(enabled=True, nli=NLIStageConfig(enabled=True))
@@ -262,12 +247,10 @@ def test_nli_stage_no_anchors_is_noop_and_never_calls_model() -> None:
         _make_candidate(0, "c0", "node-a", rerank_score=0.50),
         _make_candidate(1, "c1", "node-b", rerank_score=0.40),
     ]
-
     out = NLIStage(cfg.nli, model=stub).run("q", cands, ctx)
     assert stub.calls == []
     assert all(res.verdict is Verdict.UNCERTAIN for res in out.values())
     assert all(res.reason == "no_anchors" for res in out.values())
-
 
 def test_nli_stage_prefers_distinct_nodes_for_anchors() -> None:
     # Two high-scoring chunks from node-a and one slightly lower from node-b
@@ -275,11 +258,9 @@ def test_nli_stage_prefers_distinct_nodes_for_anchors() -> None:
     a2 = _make_candidate(1, "a2", "node-a", rerank_score=0.96, node_trust=1.0)
     b1 = _make_candidate(2, "b1", "node-b", rerank_score=0.90, node_trust=1.0)
     cand = _make_candidate(3, "target", "node-c", rerank_score=0.50)
-
     stub = _StubNLIModel()
     cfg = VerifierConfig(enabled=True, nli=NLIStageConfig(enabled=True, anchors=2))
     ctx = CascadeContext(config=cfg, accepted_candidates=[a1, a2, b1])
-
     NLIStage(cfg.nli, model=stub).run("q", [cand], ctx)
     assert stub.calls[0] == [("a1", "target"), ("b1", "target")]
 
@@ -336,11 +317,9 @@ def test_nli_stage_timeout_degrades_to_noop_in_sync_and_async() -> None:
     assert async_out[1].verdict is Verdict.UNCERTAIN
     assert async_out[1].reason == "nli_timeout"
 
-
 # ---------------------------------------------------------------------------
 # Acceptance test: NLIStage never receives candidates already decided earlier
 # ---------------------------------------------------------------------------
-
 
 def test_acceptance_nli_stage_never_receives_earlier_decided_candidates() -> None:
     """Spy-wrapped NLIStage receives only UNCERTAIN candidates while using ACCEPT anchors."""
@@ -394,7 +373,6 @@ def test_acceptance_nli_stage_never_receives_earlier_decided_candidates() -> Non
         ],
         config=cfg,
     )
-
     cands = [
         _make_candidate(0, "", "node-a", rerank_score=0.95),                         # REJECT at integrity
         _make_candidate(1, "trusted anchor", "node-a", rerank_score=0.95),           # ACCEPT at relevance_gate
@@ -402,7 +380,6 @@ def test_acceptance_nli_stage_never_receives_earlier_decided_candidates() -> Non
         _make_candidate(3, "contradicted uncertain", "node-b", rerank_score=0.55),   # UNCERTAIN -> NLI REJECT
         _make_candidate(4, "entailed uncertain", "node-c", rerank_score=0.50),       # UNCERTAIN -> NLI ACCEPT
     ]
-
     store = NodeStatsStore(persist_path=None)
     ctx = CascadeContext(
         config=cfg,
@@ -412,7 +389,6 @@ def test_acceptance_nli_stage_never_receives_earlier_decided_candidates() -> Non
     )
 
     res = asyncio.run(cascade.arun("query", cands, ctx))
-
     # Acceptance assertion: NLI received ONLY the 2 undecided candidates (idx 3 and 4)
     assert spy_nli.seen_candidate_indices == [3, 4]
     assert spy_nli.seen_anchor_indices == [1]
@@ -433,11 +409,9 @@ def test_acceptance_nli_stage_never_receives_earlier_decided_candidates() -> Non
     assert store.get("node-b").count == 0
     assert store.get("node-c").count == 1
 
-
 # ---------------------------------------------------------------------------
 # Endpoint integration test (/api/v1/query with async 4-stage cascade)
 # ---------------------------------------------------------------------------
-
 
 class _FakeAdmission:
     def get_fingerprint_for_node(self, node_id: str) -> str | None:
@@ -449,14 +423,12 @@ class _FakeAdmission:
     def save_fingerprint_trust_state(self, fp: str, state: dict[str, Any]) -> None:
         pass
 
-
 class _FakeBroker:
     def __init__(self, nodes_payload: dict[str, Any]) -> None:
         self._payload = {"nodes": nodes_payload}
 
     def submit_query(self, **kwargs: Any) -> dict[str, Any]:
         return self._payload
-
 
 class _FakeFlowerServer:
     def __init__(self, registry: dict[str, Any], nodes_payload: dict[str, Any]) -> None:
@@ -467,7 +439,6 @@ class _FakeFlowerServer:
     def get_node_registry(self) -> dict[str, Any]:
         return self._registry
 
-
 class _FakeEmbedder:
     dimension = 2
 
@@ -476,7 +447,6 @@ class _FakeEmbedder:
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         return [[1.0, 0.0] for _ in texts]
-
 
 def test_query_endpoint_drops_nli_contradicted_chunk(
     monkeypatch: pytest.MonkeyPatch,
@@ -531,7 +501,6 @@ def test_query_endpoint_drops_nli_contradicted_chunk(
         },
     }
     server = _FakeFlowerServer(registry=registry, nodes_payload=nodes_payload)
-
     rerank_stub = SimpleNamespace(
         predict=lambda pairs, **kw: [
             3.0 if "inhibits" in p else 0.2 for _, p in pairs
@@ -546,7 +515,6 @@ def test_query_endpoint_drops_nli_contradicted_chunk(
             }
         }
     )
-
     cfg = JudgeConfig(
         rerank={"enabled": True, "normalization": "sigmoid"},
         verifier={
@@ -571,7 +539,6 @@ def test_query_endpoint_drops_nli_contradicted_chunk(
     app = FastAPI()
     app.include_router(endpoints.router, prefix="/api/v1")
     client = TestClient(app)
-
     monkeypatch.setattr(endpoints, "embedder", _FakeEmbedder())
     monkeypatch.setattr(endpoints, "tasr_router", router)
     monkeypatch.setattr(endpoints, "get_flower_server", lambda: server)
@@ -597,11 +564,9 @@ def test_query_endpoint_drops_nli_contradicted_chunk(
     assert body["routing_info"]["verifier"]["rejected_count"] == 1
     assert body["routing_info"]["verifier"]["stage_counts"]["nli"] == 1
 
-
 # ---------------------------------------------------------------------------
 # Slow integration test (real DeBERTa NLI model — run manually with `-m slow`)
 # ---------------------------------------------------------------------------
-
 
 @pytest.mark.slow
 def test_real_nli_model_detects_contradiction_and_entailment() -> None:
@@ -623,7 +588,6 @@ def test_real_nli_model_detects_contradiction_and_entailment() -> None:
     ]
 
     probs = model.predict(pairs)
-
     assert len(probs) == 2
     assert probs[0]["contradiction"] > 0.80
     assert probs[1]["entailment"] > 0.70

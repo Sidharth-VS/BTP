@@ -1,15 +1,8 @@
-#Pseudo-Testing code, 
-#Currently not the part of main project
-
 """Unit tests for TASR registration, routing, feedback, and trust updates."""
-
 import math
-
 import numpy as np
 import pytest
-
 from coordinator.app.tasr.router import TrustAwareRouter
-
 
 def make_router(**overrides) -> TrustAwareRouter:
     options = {
@@ -25,7 +18,6 @@ def make_router(**overrides) -> TrustAwareRouter:
     options.update(overrides)
     return TrustAwareRouter(**options)
 
-
 def register_two_directional_nodes(router: TrustAwareRouter) -> None:
     router.register_client(
         "x-node",
@@ -40,10 +32,8 @@ def register_two_directional_nodes(router: TrustAwareRouter) -> None:
         doc_embeddings=[[0.0, 1.0]],
     )
 
-
 def test_register_client_normalizes_centroid_profile_and_documents():
     router = make_router()
-
     router.register_client(
         "node-a",
         centroid=[3.0, 4.0],
@@ -61,16 +51,13 @@ def test_register_client_normalizes_centroid_profile_and_documents():
     assert router.agreement_trust["node-a"] == 1.0
     assert router.feedback_count["node-a"] == 0
 
-
 def test_register_client_defaults_documents_and_profiles_to_centroid():
     router = make_router()
-
     router.register_client("node-a", centroid=[0.0, 7.0])
 
     np.testing.assert_allclose(router.centroids["node-a"], [0.0, 1.0])
     np.testing.assert_allclose(router.profile_centroids["node-a"], [[0.0, 1.0]])
     np.testing.assert_allclose(router.doc_embeddings["node-a"], [[0.0, 1.0]])
-
 
 def test_profile_routing_uses_best_matching_profile_centroid():
     router = make_router()
@@ -88,7 +75,6 @@ def test_profile_routing_uses_best_matching_profile_centroid():
     assert router.query_affinity([1.0, 0.0])["multi-profile"] == pytest.approx(
         1.0
     )
-
 
 def test_effective_trust_combines_defense_components_and_cold_start():
     router = make_router(
@@ -119,7 +105,6 @@ def test_effective_trust_combines_defense_components_and_cold_start():
         cold_start * 0.25 * (0.2 + 0.8 * 0.5)
     )
 
-
 def test_route_orders_by_similarity_times_effective_trust():
     router = make_router()
     router.register_client("aligned", centroid=[1.0, 0.0])
@@ -131,7 +116,6 @@ def test_route_orders_by_similarity_times_effective_trust():
     assert raw_scores["aligned"] > raw_scores["less-aligned"]
     assert selected[0] == "less-aligned"
     assert selected[1] == "aligned"
-
 
 def test_register_node_alias_averages_profiles_and_restores_trust():
     router = make_router()
@@ -147,7 +131,6 @@ def test_register_node_alias_averages_profiles_and_restores_trust():
             "reputation_history": [1.0, 0.4],
         },
     )
-
     assert router.centroids["node-a"] == pytest.approx(
         [1.0 / math.sqrt(2.0), 1.0 / math.sqrt(2.0)]
     )
@@ -160,7 +143,6 @@ def test_register_node_alias_averages_profiles_and_restores_trust():
     assert router.feedback_count["node-a"] == 7
     assert router.reputation_history["node-a"] == [1.0, 0.4]
 
-
 def test_reregister_without_snapshot_preserves_in_memory_trust():
     router = make_router()
     router.register_client("node-a", centroid=[1.0, 0.0])
@@ -172,7 +154,6 @@ def test_reregister_without_snapshot_preserves_in_memory_trust():
     assert router.reputation["node-a"] == pytest.approx(0.3)
     assert router.feedback_count["node-a"] == 9
     assert router.centroids["node-a"] == pytest.approx([0.0, 1.0])
-
 
 def test_trust_state_properties_are_readable_and_writable():
     router = make_router()
@@ -190,7 +171,6 @@ def test_trust_state_properties_are_readable_and_writable():
     assert state.u_agr == pytest.approx(0.6)
     assert state.feedback_count == 3
     assert state.s_i == pytest.approx(router._cold_start_factor("node-a"))
-
 
 def test_relevance_and_consistency_feedback_for_aligned_evidence():
     router = make_router()
@@ -212,7 +192,6 @@ def test_relevance_and_consistency_feedback_for_aligned_evidence():
         "node-a", query, unrelated
     ) == pytest.approx(0.0)
 
-
 def test_consistency_and_agreement_feedback_penalize_missing_evidence():
     router = make_router()
     router.register_client("node-a", centroid=[1.0, 0.0])
@@ -233,7 +212,6 @@ def test_consistency_and_agreement_feedback_penalize_missing_evidence():
         0.5,
     )
     assert agreement == {}
-
 
 def test_update_trust_decays_bad_signals_and_recovers_good_signals():
     router = make_router(
@@ -269,7 +247,6 @@ def test_update_trust_decays_bad_signals_and_recovers_good_signals():
     assert router.feedback_history["x-node"] == pytest.approx([0.9])
     assert len(router.reputation_history["x-node"]) == 2
 
-
 def test_document_feedback_update_applies_similarity_and_profile_consistency():
     router = make_router(defense_mode="rel_cons", fixed_threshold=0.5)
     register_two_directional_nodes(router)
@@ -296,7 +273,6 @@ def test_document_feedback_update_applies_similarity_and_profile_consistency():
     assert router.reputation["x-node"] == pytest.approx(1.0)
     assert router.reputation["y-node"] < 1.0
     assert router.consistency_trust["y-node"] < 1.0
-
 
 def test_relevance_failure_forces_consistency_and_agreement_to_decay():
     """Adversary repro: irrelevant evidence must not keep u_cons/u_agr at 1.0."""
@@ -351,7 +327,6 @@ def test_relevance_failure_forces_consistency_and_agreement_to_decay():
     assert router.consistency_trust["honest-a"] == pytest.approx(1.0)
     assert router.agreement_trust["honest-a"] == pytest.approx(1.0)
 
-
 def test_agreement_is_uninformative_without_two_comparable_peers():
     router = make_router()
     register_two_directional_nodes(router)
@@ -368,7 +343,6 @@ def test_agreement_is_uninformative_without_two_comparable_peers():
     )
 
     assert agreement == {}
-
 
 def test_eligible_gate_records_feedback_but_does_not_penalize_excluded_node():
     router = make_router()
@@ -388,7 +362,6 @@ def test_eligible_gate_records_feedback_but_does_not_penalize_excluded_node():
     assert router.reputation["y-node"] == pytest.approx(1.0)
     assert router.rel_feedback_history["y-node"] == [0.0]
 
-
 def test_warmup_suppresses_updates_but_records_feedback_histories():
     router = make_router(warmup_queries=1)
     register_two_directional_nodes(router)
@@ -407,7 +380,6 @@ def test_warmup_suppresses_updates_but_records_feedback_histories():
     assert router.agreement_trust["y-node"] == state_before["u_agr"]
     assert router.feedback_count["y-node"] == 1
     assert router.rel_feedback_history["y-node"] == [0.0]
-
 
 def test_exploration_adds_extra_feedback_target_on_configured_update_interval():
     router = make_router(explore_interval=2, explore_extra=1)
@@ -442,7 +414,6 @@ def test_exploration_adds_extra_feedback_target_on_configured_update_interval():
     assert len(feedback_after_two) == 2
     assert feedback_after_two[0] == primary_after_two[0]
     assert len(set(feedback_after_two)) == 2
-
 
 def test_defense_mode_none_does_not_weight_routing_by_reputation():
     router = make_router(defense_mode="none")

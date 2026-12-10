@@ -10,6 +10,7 @@ can access deps.get_flower_server() immediately.
 """
 import logging
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -31,12 +32,9 @@ logging.basicConfig(
 logging.getLogger("flwr").setLevel(logging.WARNING)
 logger = logging.getLogger("coordinator")
 
-
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-
-import sys
 
 class CoordinatorConfig(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
@@ -54,7 +52,6 @@ class CoordinatorConfig(BaseSettings):
     )
     # Raw `tasr:` block from config.yaml, applied to the router by configure_tasr().
     tasr: Dict[str, Any] = Field(default_factory=dict)
-
 
 def load_config(yaml_path: str = "coordinator/config.yaml") -> CoordinatorConfig:
     path = Path(yaml_path)
@@ -84,7 +81,6 @@ def load_config(yaml_path: str = "coordinator/config.yaml") -> CoordinatorConfig
 
     return CoordinatorConfig(**flat)
 
-
 # ---------------------------------------------------------------------------
 # FastAPI app (created at import time; FlowerServer injected before first request)
 # ---------------------------------------------------------------------------
@@ -98,11 +94,9 @@ app = FastAPI(
 from coordinator.app.api.v1 import endpoints as v1_endpoints  # noqa: E402
 app.include_router(v1_endpoints.router, prefix="/api/v1")
 
-
 @app.get("/")
 def root():
     return {"service": "FedRAG Coordinator", "version": "0.1.0", "status": "running"}
-
 
 # ---------------------------------------------------------------------------
 # Entry point
