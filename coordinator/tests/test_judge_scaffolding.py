@@ -15,6 +15,7 @@ from coordinator.app.verify import (
     build_cascade,
 )
 from shared.config import JudgeConfig, RerankConfig, VerifierConfig
+from shared.config import NLIStageConfig, RerankConfig, VerifierConfig
 from coordinator.app.rerank import CrossEncoderReranker, Reranker, RerankResult, build_reranker
 
 
@@ -101,9 +102,15 @@ def test_factories_and_cascade_scaffold_behavior_when_enabled() -> None:
 
     with pytest.raises(NotImplementedError):
         build_reranker(RerankConfig(enabled=True, backend="onnx"))
-    with pytest.raises(NotImplementedError):
-        build_cascade(VerifierConfig(enabled=True))
 
-    cascade = Cascade(stages=[], config=VerifierConfig())
+    cascade = build_cascade(VerifierConfig(enabled=True))
+    assert isinstance(cascade, Cascade)
+    assert [s.name for s in cascade.stages] == ["integrity", "outlier", "relevance_gate"]
+
     with pytest.raises(NotImplementedError):
-        cascade.run("q", [], CascadeContext(config=VerifierConfig()))
+        build_cascade(VerifierConfig(enabled=True, nli=NLIStageConfig(enabled=True)))
+
+    empty_res = Cascade(stages=[], config=VerifierConfig()).run(
+        "q", [], CascadeContext(config=VerifierConfig())
+    )
+    assert empty_res.results == {}
