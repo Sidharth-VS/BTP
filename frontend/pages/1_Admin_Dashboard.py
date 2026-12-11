@@ -54,6 +54,107 @@ def histories_frame(histories: dict) -> pd.DataFrame:
         }
     )
 
+def build_verifier_tables(
+    verifier_summary: dict,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Build DataFrames for per-node verdicts, stage pass-through counts, and stage timings."""
+    per_node = verifier_summary.get("per_node") or {}
+    node_rows = []
+    for node_id in sorted(per_node):
+        counts = per_node[node_id] or {}
+        accept = int(counts.get("accept", 0))
+        reject = int(counts.get("reject", 0))
+        uncertain = int(counts.get("uncertain", 0))
+        node_rows.append(
+            {
+                "node_id": str(node_id),
+                "accept": accept,
+                "reject": reject,
+                "uncertain": uncertain,
+                "total": accept + reject + uncertain,
+            }
+        )
+    node_df = pd.DataFrame(
+        node_rows, columns=["node_id", "accept", "reject", "uncertain", "total"]
+    )
+
+    per_stage = verifier_summary.get("per_stage_counts") or {}
+    stage_rows = [
+        {"stage": str(stage), "pass_through_count": int(count)}
+        for stage, count in per_stage.items()
+    ]
+    stage_df = pd.DataFrame(stage_rows, columns=["stage", "pass_through_count"])
+
+    timings = verifier_summary.get("stage_timings_ms") or {}
+    timing_rows = []
+    for stage, stats in timings.items():
+        stats = stats or {}
+        timing_rows.append(
+            {
+                "stage": str(stage),
+                "p50_ms": round(float(stats.get("p50", 0.0)), 3),
+                "p95_ms": round(float(stats.get("p95", 0.0)), 3),
+                "samples": int(stats.get("samples", 0)),
+            }
+        )
+    timings_df = pd.DataFrame(
+        timing_rows, columns=["stage", "p50_ms", "p95_ms", "samples"]
+    )
+
+    return node_df, stage_df, timings_df
+
+
+def render_verifier_section(verifier_summary: dict | None, st_mod=st) -> None:
+    """Render verifier observability tables or a disabled notice."""
+    if not verifier_summary:
+        st_mod.info(
+            "Verifier is disabled or summary is currently unavailable."
+        )
+        return
+
+    if not verifier_summary.get("enabled", False):
+        st_mod.info(
+            "Evidence verifier is disabled. Enable `verifier.enabled` in "
+            "`judge_config.yaml` to track per-node verdicts and stage timings."
+        )
+        return
+
+    node_df, stage_df, timings_df = build_verifier_tables(verifier_summary)
+    queries_verified = int(verifier_summary.get("queries_verified", 0) or 0)
+
+    cols = st_mod.columns(4)
+    cols[0].metric("Verified queries", queries_verified)
+    cols[1].metric("Accepts", int(node_df["accept"].sum()) if not node_df.empty else 0)
+    cols[2].metric("Rejects", int(node_df["reject"].sum()) if not node_df.empty else 0)
+    cols[3].metric(
+        "Uncertain", int(node_df["uncertain"].sum()) if not node_df.empty else 0
+    )
+
+    if queries_verified == 0 and node_df.empty and stage_df.empty and timings_df.empty:
+        st_mod.info("Verifier is enabled. No verified queries recorded yet.")
+        return
+
+    st_mod.subheader("Per-node verdicts")
+    if not node_df.empty:
+        st_mod.dataframe(node_df, hide_index=True, width="stretch")
+    else:
+        st_mod.caption("No per-node verdicts recorded yet.")
+
+    left_col, right_col = st_mod.columns(2)
+    with left_col:
+        st_mod.subheader("Per-stage pass-through counts")
+        if not stage_df.empty:
+            st_mod.dataframe(stage_df, hide_index=True, width="stretch")
+        else:
+            st_mod.caption("No stage pass-through counts recorded yet.")
+
+    with right_col:
+        st_mod.subheader("Recent stage timings (ms)")
+        if not timings_df.empty:
+            st_mod.dataframe(timings_df, hide_index=True, width="stretch")
+        else:
+            st_mod.caption("No stage timing samples recorded yet.")
+
 
 st.title("🛡️ TASR Network Analytics")
 # st.caption(
@@ -97,6 +198,7 @@ if not nodes:
 
 summary = fetch_optional("tasr/summary")
 attestation = fetch_optional("attestation/summary")
+verifier_summary = fetch_optional("verifier/summary")
 health = fetch_optional("health")
 df = pd.DataFrame(nodes)
 
@@ -135,8 +237,8 @@ progress_value = (
 #     ),
 # )
 
-overview_tab, nodes_tab, signals_tab, security_tab = st.tabs(
-    ["📊 Overview", "🖥️ Nodes", "📈 Signals", "🔐 Security"]
+overview_tab, nodes_tab, signals_tab, verifier_tab, security_tab = st.tabs(
+    ["📊 Overview", "🖥️ Nodes", "📈 Signals", "✅ Verifier", "🔐 Security"]
 )
 
 with overview_tab:
@@ -289,6 +391,9 @@ with signals_tab:
             st.json(node_summary)
     else:
         st.caption("The coordinator did not return a TASR summary for this node.")
+
+with verifier_tab:
+    render_verifier_section(verifier_summary)
 
 with security_tab:
     if not attestation:

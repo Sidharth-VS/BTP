@@ -4,6 +4,7 @@ from coordinator.app.verify.cascade import Cascade
 from coordinator.app.verify.factory import build_cascade
 from coordinator.app.verify.nli import NLIModel
 from coordinator.app.verify.node_stats import NodeStatsStore, WelfordStats
+from coordinator.app.verify.metrics import VerifierMetrics
 from coordinator.app.verify.stages import (
     IntegrityStage,
     NLIStage,
@@ -43,4 +44,5 @@ __all__ = [
     "RankedCandidate",
     "RankingResult",
     "rank_candidates",
+    "VerifierMetrics"
 ]
