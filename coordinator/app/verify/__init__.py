@@ -18,6 +18,11 @@ from coordinator.app.verify.types import (
     StageResult,
     Verdict,
 )
+from coordinator.app.verify.ranking import (
+    RankedCandidate,
+    RankingResult,
+    rank_candidates,
+)
 
 __all__ = [
     "Candidate",
@@ -35,4 +40,7 @@ __all__ = [
     "Verdict",
     "WelfordStats",
     "build_cascade",
+    "RankedCandidate",
+    "RankingResult",
+    "rank_candidates",
 ]
