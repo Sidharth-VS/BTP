@@ -10,6 +10,7 @@ import logging
 import os
 from datetime import datetime
 from typing import Any, Dict, List, Mapping, Optional
+import json
 
 import numpy as np
 
@@ -42,6 +43,7 @@ from coordinator.app.verify import (
     CascadeResult,
     NodeStatsStore,
     Verdict,
+    VerifierMetrics,
     build_cascade,
     rank_candidates,
 )
@@ -124,6 +126,7 @@ judge_config: JudgeConfig = JudgeConfig()
 reranker: Optional[Reranker] = None
 verifier_cascade: Optional[Cascade] = None
 verifier_node_stats: Optional[NodeStatsStore] = None
+verifier_metrics = VerifierMetrics()
 
 
 def configure_judge(config: Optional[JudgeConfig] = None) -> JudgeConfig:
@@ -379,6 +382,16 @@ async def query(req: QueryRequest) -> QueryResponse:
         cascade_result=cascade_result,
         ranking_mode=judge_config.ranking.mode,
     )
+    if cascade_result is not None:
+        verifier_log_payload = verifier_metrics.record(
+            candidates,
+            cascade_result,
+            all_rejected=ranking_out.all_rejected,
+        )
+        logger.info(
+            "verifier_query_summary %s",
+            json.dumps(verifier_log_payload, sort_keys=True),
+        )
 
     all_sources: List[SourceResult] = []
     generation_sources: List[SourceResult] = []
@@ -649,6 +662,11 @@ def get_tasr_summary() -> Dict[str, Any]:
             for nid in tasr_router.centroids
         },
     }
+
+@router.get("/verifier/summary")
+async def get_verifier_summary() -> Dict[str, Any]:
+    """Returns per-node verdict counts, per-stage pass-through counts, and stage timing percentiles."""
+    return verifier_metrics.summary(enabled=bool(judge_config.verifier.enabled))
 
 
 @router.get("/health", response_model=HealthResponse)
