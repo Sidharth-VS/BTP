@@ -435,13 +435,46 @@ async def query(req: QueryRequest) -> QueryResponse:
     f_rel: Dict[str, float] = {}
     f_cons: Dict[str, float] = {}
     node_trust_rel: Dict[str, float] = {}
+    f_ver: Optional[Dict[str, float]] = None
+
+    use_rerank_relevance = (
+        judge_config.trust.rerank_as_relevance and rerank_succeeded
+    )
+    verifier_weight = float(judge_config.trust.verifier_weight)
+    use_verifier_feedback = verifier_weight > 0.0 and cascade_result is not None
+    if use_verifier_feedback:
+        f_ver = {}
 
     for nid in feedback_targets:
         docs = verified_embeddings.get(nid, [])
-        f_rel[nid] = TASRFeedbackEngine.calculate_relevance(q_emb, docs)
+        if use_rerank_relevance:
+            node_rr_scores = [
+                c.rerank_score
+                for c in candidates
+                if c.node_id == str(nid) and c.rerank_score is not None
+            ]
+            if node_rr_scores:
+                f_rel[nid] = TASRFeedbackEngine.calculate_rerank_relevance(node_rr_scores)
+            elif not docs:
+                f_rel[nid] = 0.0
+            else:
+                f_rel[nid] = TASRFeedbackEngine.calculate_relevance(q_emb, docs)
+        else:
+            f_rel[nid] = TASRFeedbackEngine.calculate_relevance(q_emb, docs)
+
         centroids = tasr_router.profile_centroids.get(nid)
         f_cons[nid] = TASRFeedbackEngine.calculate_consistency(q_emb, centroids, docs)
         node_trust_rel[nid] = tasr_router.reputation.get(nid, 1.0)
+
+        if use_verifier_feedback and f_ver is not None and cascade_result is not None:
+            node_stage_results = [
+                cascade_result.results[c.idx]
+                for c in candidates
+                if c.node_id == str(nid) and c.idx in cascade_result.results
+            ]
+            ver_signal = TASRFeedbackEngine.calculate_verifier_signal(node_stage_results)
+            if ver_signal is not None:
+                f_ver[nid] = ver_signal
 
     f_agr = TASRFeedbackEngine.calculate_cross_client_agreement(
         feedback_targets, verified_embeddings, f_rel, node_trust_rel
@@ -457,7 +490,15 @@ async def query(req: QueryRequest) -> QueryResponse:
             if affinities.get(nid, 0.0) >= tasr_router.min_query_affinity
         }
 
-    tasr_router.update_trust(feedback_targets, f_rel, f_cons, f_agr, eligible=eligible_targets)
+    tasr_router.update_trust(
+        feedback_targets,
+        f_rel,
+        f_cons,
+        f_agr,
+        eligible=eligible_targets,
+        f_ver=f_ver,
+        verifier_weight=verifier_weight if use_verifier_feedback else 0.0,
+    )
     for nid in feedback_targets:
         fp = flower.admission_manager.get_fingerprint_for_node(nid)
         if fp:
