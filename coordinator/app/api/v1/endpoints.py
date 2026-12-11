@@ -43,6 +43,7 @@ from coordinator.app.verify import (
     NodeStatsStore,
     Verdict,
     build_cascade,
+    rank_candidates,
 )
 from shared.config import JudgeConfig, load_judge_config
 
@@ -308,7 +309,9 @@ async def query(req: QueryRequest) -> QueryResponse:
                     timeout=judge_config.rerank.timeout_s,
                 )
                 for cand, rr_score in zip(candidates, scores):
-                    cand.rerank_score = float(rr_score)
+                    cand.rerank_score = (
+                        float(rr_score) if rr_score is not None else None
+                    )
                 rerank_succeeded = True
             except Exception as exc:
                 logger.warning(
@@ -371,26 +374,19 @@ async def query(req: QueryRequest) -> QueryResponse:
                         detail=f"Verifier failed: {exc}",
                     ) from exc
 
-    use_rerank_ranking = (
-        judge_config.ranking.mode == "rerank"
-        and rerank_succeeded
-        and all(c.rerank_score is not None for c in candidates)
+    ranking_out = rank_candidates(
+        candidates=candidates,
+        cascade_result=cascade_result,
+        ranking_mode=judge_config.ranking.mode,
     )
 
     all_sources: List[SourceResult] = []
     generation_sources: List[SourceResult] = []
-    rejected_count = 0
+    rejected_count = ranking_out.rejected_count
 
-    for cand in candidates:
-        vres = cascade_result.results.get(cand.idx) if cascade_result is not None else None
-        if vres is not None and vres.verdict is Verdict.REJECT:
-            rejected_count += 1
-            continue
-
-        if use_rerank_ranking and cand.rerank_score is not None:
-            rank_score = max(cand.rerank_score * cand.node_trust, 0.0)
-        else:
-            rank_score = max(cand.retrieval_score * cand.node_trust, 0.0)
+    for item in ranking_out.ranked:
+        cand = item.candidate
+        vres = item.stage_result
 
         src = SourceResult(
             content=cand.text,
@@ -398,7 +394,7 @@ async def query(req: QueryRequest) -> QueryResponse:
             metadata=cand.metadata,
             node_id=cand.node_id,
             trust_score=cand.node_trust,
-            rank_score=rank_score,
+            rank_score=item.rank_score,
             rerank_score=cand.rerank_score if rerank_succeeded else None,
             verdict=vres.verdict.value if vres is not None else None,
             verifier_confidence=vres.confidence if vres is not None else None,
@@ -408,16 +404,19 @@ async def query(req: QueryRequest) -> QueryResponse:
         if cand.node_id in primary_routed:
             generation_sources.append(src)
 
-    generation_sources.sort(key=lambda s: s.rank_score, reverse=True)
-    all_sources.sort(key=lambda s: s.rank_score, reverse=True)
-
-    if req.use_llm:
+    if req.use_llm and not ranking_out.all_rejected:
         answer = await asyncio.to_thread(
             synthesizer.synthesize, query=req.query, sources=generation_sources
         )
     else:
         answer = None
-        logger.info("LLM synthesis skipped for query (use_llm=false)")
+        if ranking_out.all_rejected:
+            logger.warning(
+                "LLM synthesis skipped: all %d retrieved candidates were rejected by verifier",
+                rejected_count,
+            )
+        else:
+            logger.info("LLM synthesis skipped for query (use_llm=false)")
 
     # 5. Compute TASR feedback signals across all feedback targets (reusing verified_embeddings).
     for nid in feedback_targets:
@@ -480,6 +479,7 @@ async def query(req: QueryRequest) -> QueryResponse:
             "stage_counts": dict(cascade_result.stage_counts),
             "timings_ms": dict(cascade_result.timings_ms),
             "rejected_count": rejected_count,
+            "all_rejected": ranking_out.all_rejected,
         }
 
     routing_info = RoutingInfo(
