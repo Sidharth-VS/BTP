@@ -47,6 +47,14 @@ class ClientTrustState:
         self._router.agreement_trust[self.node_id] = val
 
     @property
+    def u_ver(self) -> float:
+        return self._router.verifier_trust.get(self.node_id, 1.0)
+
+    @u_ver.setter
+    def u_ver(self, val: float) -> None:
+        self._router.verifier_trust[self.node_id] = val
+
+    @property
     def feedback_count(self) -> int:
         return self._router.feedback_count.get(self.node_id, 0)
 
@@ -124,6 +132,7 @@ class TrustAwareRouter:
         self.reputation: Dict[Any, float] = {}
         self.consistency_trust: Dict[Any, float] = {}
         self.agreement_trust: Dict[Any, float] = {}
+        self.verifier_trust: Dict[Any, float] = {}
         self.feedback_count: Dict[Any, int] = {}
         self.query_count = 0
 
@@ -134,6 +143,8 @@ class TrustAwareRouter:
         self.rel_feedback_history: Dict[Any, List[float]] = {}
         self.cons_feedback_history: Dict[Any, List[float]] = {}
         self.agr_feedback_history: Dict[Any, List[float]] = {}
+        self.verifier_history: Dict[Any, List[float]] = {}
+        self.ver_feedback_history: Dict[Any, List[float]] = {}
 
     @property
     def trust_states(self) -> Dict[str, ClientTrustState]:
@@ -197,6 +208,15 @@ class TrustAwareRouter:
             self.rel_feedback_history[client_id] = list(initial_trust_state.get("rel_feedback_history") or [])
             self.cons_feedback_history[client_id] = list(initial_trust_state.get("cons_feedback_history") or [])
             self.agr_feedback_history[client_id] = list(initial_trust_state.get("agr_feedback_history") or [])
+
+            self.verifier_trust[client_id] = float(initial_trust_state.get("u_ver", 1.0))
+            self.verifier_history[client_id] = list(
+                initial_trust_state.get("verifier_history") or [self.verifier_trust[client_id]]
+            )
+            self.ver_feedback_history[client_id] = list(
+                initial_trust_state.get("ver_feedback_history") or []
+            )
+
             logger.info(
                 "TASR: Restored historical trust for node '%s' (u_rel=%.3f, count=%d)",
                 client_id, self.reputation[client_id], self.feedback_count[client_id]
@@ -223,11 +243,14 @@ class TrustAwareRouter:
             self.rel_feedback_history[client_id] = []
             self.cons_feedback_history[client_id] = []
             self.agr_feedback_history[client_id] = []
+            self.verifier_trust[client_id] = 1.0
+            self.verifier_history[client_id] = [1.0]
+            self.ver_feedback_history[client_id] = []
             logger.info("TASR: Registered client '%s'", client_id)
 
     def export_trust_state(self, client_id: Any) -> Dict[str, Any]:
         """Exports current trust state components for persistence."""
-        return {
+        state: Dict[str, Any] = {
             "u_rel": float(self.reputation.get(client_id, 1.0)),
             "u_cons": float(self.consistency_trust.get(client_id, 1.0)),
             "u_agr": float(self.agreement_trust.get(client_id, 1.0)),
@@ -240,6 +263,14 @@ class TrustAwareRouter:
             "cons_feedback_history": list(self.cons_feedback_history.get(client_id, [])),
             "agr_feedback_history": list(self.agr_feedback_history.get(client_id, [])),
         }
+        u_ver = float(self.verifier_trust.get(client_id, 1.0))
+        if u_ver != 1.0 or self.ver_feedback_history.get(client_id):
+            state["u_ver"] = u_ver
+            state["verifier_history"] = list(self.verifier_history.get(client_id, [u_ver]))
+            state["ver_feedback_history"] = list(self.ver_feedback_history.get(client_id, []))
+        return state
+    
+    
 
     def register_node(
         self,
@@ -278,6 +309,9 @@ class TrustAwareRouter:
         score = self._cold_start_factor(client_id)
         if self.defense_mode != "none":
             score *= self.reputation.get(client_id, 1.0) ** self.alpha_r
+            u_ver = self.verifier_trust.get(client_id, 1.0)
+            if u_ver != 1.0:
+                score *= u_ver
         if self.defense_mode in ("rel_cons", "rel_cons_agr"):
             score *= self._soft_gate(self.consistency_trust.get(client_id, 1.0), self.alpha_c, self.delta_c)
         if self.defense_mode == "rel_cons_agr" and top_k >= 2:
@@ -410,6 +444,20 @@ class TrustAwareRouter:
             return self._decay(current)
         return min(current * self.recovery_factor, 1.0)
 
+    def _update_verifier_score(
+        self, current: float, signal: float, weight: float
+    ) -> float:
+        """Apply TASR's multiplicative decay/recovery rule scaled by ``weight``."""
+        w = float(weight)
+        if w <= 0.0:
+            return current
+        if signal > 0.0:
+            return min(current * (self.recovery_factor ** w), 1.0)
+        if signal < 0.0:
+            exponent = w * abs(float(signal))
+            return max(current * (self.decay_factor ** exponent), self.min_reputation)
+        return current
+
     def update_trust(
         self,
         arg1: Any,
@@ -418,20 +466,9 @@ class TrustAwareRouter:
         arg4: Any = None,
         *,
         eligible: Optional[Set[Any]] = None,
+        f_ver: Optional[Dict[Any, float]] = None,
+        verifier_weight: float = 0.0,
     ) -> None:
-        """
-        Flexible update_trust supporting both:
-        - Base: update_trust(query_emb, selected_ids, returned_docs=None)
-        - Coordinator: update_trust(feedback_nodes, f_rel, f_cons, f_agr)
-
-        ``eligible`` optionally restricts which clients are actually scored; see
-        _update_from_signals().
-
-        Advancing ``query_count`` here (rather than in route_query) matches the
-        base trust_defense.update_trust(). The warmup gate below counts scored
-        updates, so a routed query that yields no feedback no longer burns a
-        warmup slot.
-        """
         self.query_count += 1
 
         if isinstance(arg1, (list, tuple)) and isinstance(arg2, dict) and isinstance(arg3, dict):
@@ -439,7 +476,15 @@ class TrustAwareRouter:
             f_rel = arg2
             f_cons = arg3
             f_agr = arg4 if isinstance(arg4, dict) else {}
-            self._update_from_signals(feedback_nodes, f_rel, f_cons, f_agr, eligible)
+            self._update_from_signals(
+                feedback_nodes,
+                f_rel,
+                f_cons,
+                f_agr,
+                eligible,
+                ver=f_ver,
+                verifier_weight=verifier_weight,
+            )
         else:
             query_emb = arg1
             selected_ids = list(arg2) if arg2 is not None else []
@@ -478,16 +523,9 @@ class TrustAwareRouter:
         cons: Dict[Any, float],
         agr: Dict[Any, float],
         eligible: Optional[Set[Any]] = None,
+        ver: Optional[Dict[Any, float]] = None,
+        verifier_weight: float = 0.0,
     ) -> None:
-        """Apply decay/recovery to the clients that were fairly tested.
-
-        ``eligible`` restricts scoring to clients whose declared domain actually
-        covers the query; the rest were routed as k_route filler and must not be
-        penalised for evidence they could not have had. Feedback histories and
-        counts are recorded for every selected client either way. Thresholds are
-        computed over the scored cohort only, since clients excluded from scoring
-        are not a valid comparison baseline.
-        """
         scored_ids = [cid for cid in selected_ids if eligible is None or cid in eligible]
 
         for cid in selected_ids:
@@ -499,6 +537,8 @@ class TrustAwareRouter:
                 self.rel_feedback_history[cid].append(rel_val)
                 self.cons_feedback_history[cid].append(cons_val)
                 self.agr_feedback_history[cid].append(agr_val)
+                if verifier_weight > 0.0 and ver and cid in ver and cid in self.ver_feedback_history:
+                    self.ver_feedback_history[cid].append(float(ver[cid]))
                 combined = 0.5 * rel_val + 0.5 * cons_val if cons else rel_val
                 self.feedback_history[cid].append(combined)
 
@@ -511,6 +551,14 @@ class TrustAwareRouter:
         if self.defense_mode == "none" or not scored_ids:
             self._record_histories()
             return
+
+        # Optional verifier trust update (active only when verifier_weight > 0)
+        if verifier_weight > 0.0 and ver:
+            for cid in scored_ids:
+                if cid in self.verifier_trust and cid in ver:
+                    self.verifier_trust[cid] = self._update_verifier_score(
+                        self.verifier_trust[cid], float(ver[cid]), verifier_weight
+                    )
 
         # Relevance is the gate for every signal: a client whose evidence did
         # not clear the relevance bar cannot have its consistency/agreement
@@ -526,16 +574,9 @@ class TrustAwareRouter:
             cid for cid in scored_ids if rel.get(cid, 0.0) >= rel_threshold
         }
         if not qualified_ids:
-            # Fixed thresholds can leave every client below the bar; with no
-            # qualified reference cohort the cons/agr comparison is undefined.
             self._record_histories()
             return
 
-        # Compute the cons/agr thresholds over the relevance-qualified cohort
-        # only. Including clients whose evidence failed relevance let a bad
-        # client drag the median down and "pass" against an equally weak peer
-        # (the node-10 u_cons = 1.0 bug). Clients that failed relevance are
-        # decayed on these signals instead of being scored on a relative median.
         if self.defense_mode in ("rel_cons", "rel_cons_agr") and cons:
             cons_threshold = self._threshold(
                 [cons.get(cid, 1.0) for cid in qualified_ids]
@@ -577,6 +618,8 @@ class TrustAwareRouter:
                 self.reputation_history[cid].append(self.reputation[cid])
                 self.consistency_history[cid].append(self.consistency_trust[cid])
                 self.agreement_history[cid].append(self.agreement_trust[cid])
+            if cid in self.verifier_history:
+                self.verifier_history[cid].append(self.verifier_trust.get(cid, 1.0))
 
     def get_effective_score(self, client_id: Any, top_k: int = 3) -> float:
         return self._effective_trust(client_id, top_k=top_k)
